@@ -832,7 +832,7 @@ def _attach_conflict_case(context):
         # when that capture finalises, so stop it first and then read the
         # published file; deleting either file by the failed run would fail
         # here.
-        check(blocker.alive(),
+        check(blocker.process.poll() is None,
               "the failed multi run stopped the already-running capture")
         blocker.send_signal(signal.SIGTERM)
         blocker_code = blocker.wait(60)
