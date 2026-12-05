@@ -100,8 +100,9 @@ pub fn run(
         None => None,
     };
 
-    // A `[[capture]]` array selects the multi-port path. Everything else keeps
-    // the stage-1/stage-2 single-port behaviour byte for byte.
+    // A `[[capture]]` array selects the multi-port path. Without it the
+    // single-port command line, configuration semantics and file contract are
+    // unchanged (screen/stats output only gained additive fields).
     if let Some(config_file) = file.as_ref() {
         if let Some(ports) = config_file.capture.as_ref() {
             if ports.is_empty() {

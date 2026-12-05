@@ -512,8 +512,26 @@ fn resource_monitor(active: Arc<AtomicUsize>, ports: Vec<MonitorPort>, stats_int
                     }
                 })
                 .unwrap_or_else(|| "unknown".to_string());
+            let mut min_free = None;
+            for port in &ports {
+                if let Ok(space) = limits::disk_space(&port.parent) {
+                    min_free = Some(match min_free {
+                        Some(current: u64) => current.min(space.free_bytes),
+                        None => space.free_bytes,
+                    });
+                }
+            }
+            let disk_free = min_free
+                .map(|bytes| bytes.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let disk_reserve = ports
+                .iter()
+                .map(|port| port.reserve_bytes)
+                .max()
+                .unwrap_or(0);
             println!(
-                "resource elapsed_seconds={} ports={} rss_bytes={rss} cpu_cores_average={cpu}",
+                "resource elapsed_seconds={} ports={} rss_bytes={rss} cpu_cores_average={cpu} \
+                 disk_free_bytes_min={disk_free} disk_reserve_bytes_max={disk_reserve}",
                 start.elapsed().as_secs(),
                 ports.len()
             );
