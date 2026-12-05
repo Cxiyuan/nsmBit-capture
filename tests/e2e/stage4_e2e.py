@@ -270,19 +270,34 @@ class NetnsProcess:
 
 def disable_vlan_offload_ends(namespace, iface):
     prefix = ["ip", "netns", "exec", namespace] if namespace else []
-    for feature in ("txvlan", "rxvlan"):
-        run(prefix + ["ethtool", "-K", iface, feature, "off"])
+    # CTAG and STAG are separate kernel features. veth exposes
+    # tx-vlan-stag-hw-insert / rx-vlan-stag-hw-parse as togglable; leaving
+    # them on moves the outer tag of a QinQ (and, depending on the kernel, a
+    # single 0x8100 tag) into skb metadata, so the engine copy would lose the
+    # tag. Try the accepted short and long names, then require them off.
+    for feature in (
+        "txvlan", "rxvlan",
+        "txvlan-stag", "rxvlan-stag",
+        "tx-vlan-stag-hw-insert", "rx-vlan-stag-hw-parse",
+    ):
+        run(prefix + ["ethtool", "-K", iface, feature, "off"], check=False)
     output = run(prefix + ["ethtool", "-k", iface]).stdout
     features = {}
     for line in output.splitlines():
         if ":" in line:
             key, value = line.split(":", 1)
             features[key.strip()] = value.strip()
-    for key in ("tx-vlan-offload", "rx-vlan-offload"):
+    for key in (
+        "tx-vlan-offload", "rx-vlan-offload",
+        "tx-vlan-stag-hw-insert", "rx-vlan-stag-hw-parse",
+    ):
         value = features.get(key)
+        if value is None:
+            continue
         check(
-            value is not None and value.startswith("off"),
-            "{}: {} is {!r} after disabling; VLAN tags would not be preserved".format(
+            value.startswith("off"),
+            "{}: {} is {!r} after disabling; the engine copy would lose the "
+            "VLAN tag. The test environment cannot disable this offload.".format(
                 iface, key, value
             ),
         )
