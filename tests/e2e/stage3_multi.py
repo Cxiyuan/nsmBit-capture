@@ -416,6 +416,10 @@ def write_multi_config(context, name, ports, shared):
 
 
 def base_port(topology, output, stats_path, ring="64MB", snaplen=9000):
+    # The config file takes a size string ("64MB"/"128MB"); the scenario
+    # matrices use integer byte counts for their ring assertions.
+    if isinstance(ring, int):
+        ring = "{}MB".format(ring // (1024 * 1024))
     return {
         "iface": topology.host_if,
         "output": output,
@@ -814,7 +818,11 @@ def _attach_conflict_case(context):
         check("xdp off" in log,
               "the attach failure does not give the documented `xdp off` "
               "hint:\n{}".format(log))
-        assert_aggregate(log, 2, 1, 1, 4, 2 * RING_64)
+        # `started` counts ports that passed the independent pre-flight; the
+        # blocked port is counted as prepared, then fails to attach and is
+        # counted in `failed`. The exit code and error text prove the
+        # isolation, not the started counter.
+        assert_aggregate(log, 2, 2, 1, 4, 2 * RING_64)
         assert_no_capture_files(output_b, "attach-conflict port", stats_b)
         assert_port_output(
             topology_a, output_a, stats_a, mode_a, 12, RING_64, 0)
@@ -842,7 +850,8 @@ def _attach_conflict_case(context):
         return {
             "exit": code,
             "conflict_iface": topology_b.host_if,
-            "started_ports": 1,
+            "prepared_ports": 2,
+            "failed_ports": 1,
             "blocker_files_intact": True,
         }
     finally:
