@@ -97,6 +97,38 @@ pub(crate) fn stop_requested() -> bool {
     STOP_REQUESTED.load(Ordering::SeqCst)
 }
 
+/// Requests the normal graceful stop path from the daemon control channel.
+///
+/// The reason stays `signal`, exactly like SIGTERM: the worker finalises
+/// pcapng/meta/stats and exits 0. Kept separate from the signal handler so the
+/// control loop can reuse the same flag without pretending a signal arrived.
+pub(crate) fn request_graceful_stop() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Makes the worker receive SIGTERM if `nsm-capd` dies unexpectedly.
+///
+/// Only used by the daemon-managed worker (a control descriptor is present);
+/// the foreground `nsmbit capture` command never calls this and keeps its
+/// documented signal behaviour.
+pub(crate) fn set_parent_death_signal() -> Result<(), ProbeError> {
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
+        return Err(internal(format!(
+            "cannot set the parent-death signal for the capture worker: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // If the daemon exited between fork/exec and prctl, the signal will never
+    // arrive; refuse to run as an unobserved orphan.
+    if unsafe { libc::getppid() } == 1 {
+        return Err(internal(
+            "nsm-capd exited before the capture worker started; refusing to capture without a \
+             supervisor",
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_aya(args: CaptureArgs) -> Result<(), ProbeError> {
     let config = prepare(&args)?;
     require_root()?;

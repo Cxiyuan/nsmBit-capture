@@ -39,10 +39,13 @@ SIZES
 
 FILTER
   Comma-separated conditions, all of which must match (logical AND):
-    proto=tcp|udp|icmp   ip=ADDR   src_ip=ADDR   dst_ip=ADDR
-    port=PORT   src_port=PORT   dst_port=PORT
-  and/or/not and parentheses are not supported. --no-filter clears a filter
-  configured in the file.
+    proto=tcp|udp|icmp   ip=ADDR|CIDR   src_ip=ADDR|CIDR   dst_ip=ADDR|CIDR
+    port=PORT|MIN-MAX   src_port=PORT|MIN-MAX   dst_port=PORT|MIN-MAX
+  `|` ORs values of one field, CIDR and inclusive port ranges are supported,
+  and `!key=...` negates the whole field predicate (precedence: ! > | > ,).
+  Example: proto=tcp|udp,port=80|443|8000-8080,!src_ip=10.0.0.0/8
+  Parentheses and the and/or/not keywords are not supported. The old
+  key=value form keeps its meaning. --no-filter clears a file filter.
 
 CONFIG FILE
   --config PATH loads defaults from a TOML file. Explicit command-line flags
@@ -222,6 +225,18 @@ pub struct CaptureArgs {
     /// promiscuous state either way.
     #[arg(long)]
     pub no_promisc: bool,
+
+    /// Internal: session identifier assigned by nsm-capd. Hidden from the
+    /// documentated CLI; the foreground `nsmbit capture` path generates a
+    /// random UUID as before when it is absent.
+    #[arg(long, value_name = "ID", hide = true)]
+    pub session_id: Option<String>,
+
+    /// Internal: inherited control-channel descriptor used by nsm-capd.
+    /// Hidden from the documented CLI; without it capture never polls a
+    /// control socket and behaves exactly like the stage-1 foreground CLI.
+    #[arg(long, value_name = "FD", hide = true)]
+    pub control_fd: Option<i32>,
 }
 
 /// Which options the operator actually typed on the command line.

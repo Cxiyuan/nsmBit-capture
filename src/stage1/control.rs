@@ -1,0 +1,200 @@
+//! Worker side of the `nsm-capd` control channel.
+//!
+//! The daemon and its worker are separate processes connected by a Unix
+//! `socketpair(2)` created before `exec`. Messages are newline-delimited JSON:
+//!
+//! ```text
+//! worker -> daemon  {"event":"ready", ...} / {"event":"error", ...}
+//! daemon -> worker  {"op":"reload","config":"<toml>"} / {"op":"stop"}
+//! worker -> daemon  {"ok":true,"applied":[...],"restart_required":[...]}
+//!                   {"ok":false,"code":"...","message":"..."}
+//! ```
+//!
+//! The worker never blocks on the channel: the descriptor is non-blocking and
+//! is only serviced after a bounded ring-buffer batch, so a slow or dead daemon
+//! cannot stop capture. A closed channel is a hard error: the worker finalises
+//! its files and exits instead of continuing as an unobserved orphan. The
+//! daemon additionally sets `PR_SET_PDEATHSIG` in the worker, so a daemon crash
+//! does not leave capture running.
+
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+use serde_json::Value;
+
+use crate::error::{internal, io as io_error, ProbeError};
+
+const MAX_BUFFER_BYTES: usize = 1024 * 1024;
+
+pub struct ControlChannel {
+    fd: OwnedFd,
+    pending: Vec<u8>,
+}
+
+impl ControlChannel {
+    /// Wraps the inherited descriptor as a non-blocking, close-on-exec fd.
+    pub fn from_raw_fd(fd: RawFd) -> Result<Self, ProbeError> {
+        if fd < 0 {
+            return Err(internal(format!(
+                "--control-fd must be a non-negative file descriptor, got {fd}"
+            )));
+        }
+        // SAFETY: the daemon passed this descriptor to the worker across exec;
+        // ownership is transferred to this process exactly once.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        set_flags(&owned)?;
+        Ok(Self {
+            fd: owned,
+            pending: Vec::new(),
+        })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// Reads every complete newline-delimited JSON message currently queued.
+    pub fn take_messages(&mut self) -> Result<Vec<Value>, ProbeError> {
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len(),
+                )
+            };
+            if read > 0 {
+                self.pending
+                    .extend_from_slice(&chunk[..read as usize]);
+                if self.pending.len() > MAX_BUFFER_BYTES {
+                    return Err(internal(
+                        "control channel message exceeds the 1 MiB protocol limit",
+                    ));
+                }
+                continue;
+            }
+            if read == 0 {
+                return Err(io_error(
+                    "control channel closed by nsm-capd; stopping the capture worker",
+                ));
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => break,
+                Some(libc::EINTR) => continue,
+                _ => {
+                    return Err(io_error(format!(
+                        "cannot read from the control channel: {error}"
+                    )));
+                }
+            }
+        }
+
+        let mut messages = Vec::new();
+        while let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=position).collect();
+            let line = &line[..line.len().saturating_sub(1)];
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let value: Value = serde_json::from_slice(line).map_err(|error| {
+                internal(format!(
+                    "invalid JSON on the control channel: {error}; the worker keeps the current \
+                     configuration"
+                ))
+            })?;
+            messages.push(value);
+        }
+        Ok(messages)
+    }
+
+    /// Sends one JSON message followed by a newline, retrying on EAGAIN.
+    pub fn send(&mut self, value: &Value) -> Result<(), ProbeError> {
+        let mut line = serde_json::to_vec(value).map_err(|error| {
+            internal(format!("cannot serialise a control message: {error}"))
+        })?;
+        line.push(b'\n');
+        let mut written = 0usize;
+        while written < line.len() {
+            let rc = unsafe {
+                libc::write(
+                    self.fd.as_raw_fd(),
+                    line[written..].as_ptr().cast(),
+                    line.len() - written,
+                )
+            };
+            if rc > 0 {
+                written += rc as usize;
+                continue;
+            }
+            if rc == 0 {
+                return Err(io_error(
+                    "control channel closed while writing to nsm-capd",
+                ));
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => {
+                    let mut pollfd = libc::pollfd {
+                        fd: self.fd.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pollfd, 1, 100) };
+                    if rc < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        return Err(io_error(format!(
+                            "cannot wait for the control channel: {error}"
+                        )));
+                    }
+                    if rc == 0 {
+                        return Err(io_error(
+                            "nsm-capd did not drain the control channel within 100ms",
+                        ));
+                    }
+                }
+                Some(libc::EINTR) => continue,
+                _ => {
+                    return Err(io_error(format!(
+                        "cannot write to the control channel: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn set_flags(fd: &OwnedFd) -> Result<(), ProbeError> {
+    let raw = fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io_error(format!(
+            "cannot read control channel flags: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io_error(format!(
+            "cannot make the control channel non-blocking: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let descriptor_flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if descriptor_flags < 0 {
+        return Err(io_error(format!(
+            "cannot read control channel descriptor flags: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if unsafe { libc::fcntl(raw, libc::F_SETFD, descriptor_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io_error(format!(
+            "cannot set close-on-exec on the control channel: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}

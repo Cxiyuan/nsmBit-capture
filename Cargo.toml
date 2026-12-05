@@ -12,6 +12,16 @@ default-run = "nsmbit-probe"
 name = "nsmbit"
 path = "src/bin/nsmbit.rs"
 
+# Current component names (D-045). `nsmbit` above stays as a deprecated
+# compatibility wrapper around the same code; `nsmbit-probe` is unchanged.
+[[bin]]
+name = "nsm-cap"
+path = "src/bin/nsm-cap.rs"
+
+[[bin]]
+name = "nsm-capd"
+path = "src/bin/nsm-capd.rs"
+
 [[bin]]
 name = "nsmbit-probe"
 path = "src/main.rs"

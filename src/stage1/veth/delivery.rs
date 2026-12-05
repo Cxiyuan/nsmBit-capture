@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{
     sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -268,8 +268,10 @@ struct EngineHandle {
 #[derive(Clone)]
 pub struct VethHandle {
     engines: Vec<EngineHandle>,
-    filter: Option<Arc<SymFilter>>,
-    archive: ArchiveMode,
+    /// Hot-reloadable veth rule description. The data path uses the XDP match
+    /// bit; this copy only feeds snapshots and the XDP config on reload.
+    filter: Arc<RwLock<Option<Arc<SymFilter>>>>,
+    archive: Arc<RwLock<ArchiveMode>>,
     counters: Arc<GlobalCounters>,
     /// Last per-port XDP counter snapshot, used to add only deltas to the
     /// process-wide totals (and never double count across stats intervals).
@@ -371,20 +373,55 @@ impl VethHandle {
 
     /// Frames the `archive_filter = "veth"` archive excluded for this port.
     pub fn archive_filtered(&self, counters: &CaptureCounters) -> u64 {
-        match self.archive {
+        let archive = self.read_archive();
+        match archive {
             ArchiveMode::Veth => counters.archive_filtered(),
             ArchiveMode::All => 0,
+        }
+    }
+
+    /// Applies a hot-reloaded `[veth]` rule and archive mode.
+    ///
+    /// The XDP maps are updated by the caller first; this only refreshes the
+    /// userspace view used for snapshots and archive accounting.
+    pub fn set_veth_state(&self, filter: Option<Arc<SymFilter>>, archive: ArchiveMode) {
+        match self.filter.write() {
+            Ok(mut guard) => *guard = filter,
+            Err(poisoned) => *poisoned.into_inner() = filter,
+        }
+        self.set_archive_mode(archive);
+    }
+
+    pub fn set_archive_mode(&self, archive: ArchiveMode) {
+        match self.archive.write() {
+            Ok(mut guard) => *guard = archive,
+            Err(poisoned) => *poisoned.into_inner() = archive,
+        }
+    }
+
+    fn read_archive(&self) -> ArchiveMode {
+        match self.archive.read() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    fn read_filter(&self) -> Option<Arc<SymFilter>> {
+        match self.filter.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
     /// Filter description that must be installed in the XDP program before it
     /// is attached to this port.
     pub fn xdp_config(&self) -> XdpFilterConfig {
-        match &self.filter {
-            Some(filter) => filter.xdp_config(self.archive),
+        let archive = self.read_archive();
+        match self.read_filter() {
+            Some(filter) => filter.xdp_config(archive),
             None => XdpFilterConfig {
                 mode: XdpFilterMode::All,
-                archive_all: self.archive == ArchiveMode::All,
+                archive_all: archive == ArchiveMode::All,
                 ..XdpFilterConfig::default()
             },
         }
@@ -393,11 +430,13 @@ impl VethHandle {
     /// Structured snapshot for `.meta.json` / `.stats.jsonl` and the periodic
     /// screen line. Counters are process-wide (one aggregate veth per engine).
     pub fn snapshot(&self) -> Value {
+        let archive = self.read_archive();
+        let filter = self.read_filter();
         json!({
             "enabled": true,
-            "mode": if self.filter.is_some() { "symmetric" } else { "all" },
-            "archive_filter": self.archive.as_str(),
-            "filter": self.filter.as_ref().map(|filter| filter.to_json()),
+            "mode": if filter.is_some() { "symmetric" } else { "all" },
+            "archive_filter": archive.as_str(),
+            "filter": filter.as_ref().map(|filter| filter.to_json()),
             "counters": self.counters.snapshot(),
             "engines": self
                 .engines
@@ -691,8 +730,8 @@ pub fn start(plan: Option<&VethPlan>, snaplen: u32) -> (Option<VethRuntime>, Opt
 
     let handle = VethHandle {
         engines: handles,
-        filter: plan.filter.clone(),
-        archive: plan.archive,
+        filter: Arc::new(RwLock::new(plan.filter.clone())),
+        archive: Arc::new(RwLock::new(plan.archive)),
         counters: Arc::clone(&counters),
         counter_state: Arc::new(Mutex::new(HashMap::new())),
     };
