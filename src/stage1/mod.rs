@@ -5,6 +5,8 @@
 //!
 //! * a stable command line with `--duration`, `--max-file-size`, `--filter`
 //!   and `--stats-json`;
+//! * a TOML `--config` file, explicit command-line overrides and
+//!   `--check-config` validation without attaching XDP;
 //! * startup self-checks with explicit exit codes and human-readable errors;
 //! * userspace filtering (protocol / IP / port, comma = AND);
 //! * the `.meta.json` and `.stats.jsonl` engine contract;
@@ -15,6 +17,7 @@
 //! changes that command's interface.
 
 pub mod cli;
+pub mod config;
 pub mod filter;
 pub mod ids;
 pub mod journal;

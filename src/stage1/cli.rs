@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args, Parser, Subcommand};
 
 use super::limits::{
     parse_byte_size, DEFAULT_DURATION_SECONDS, MAX_DURATION_SECONDS, MAX_FILE_SIZE_BYTES_DEFAULT,
-    STATS_INTERVAL_SECONDS_DEFAULT,
+    STATS_INTERVAL_SECONDS_DEFAULT, STATS_INTERVAL_SECONDS_MAX,
 };
 use crate::model::{DEFAULT_SNAPLEN, RING_BUFFER_BYTES_MAX, STAGE1_RING_BUFFER_BYTES};
 
@@ -20,22 +21,35 @@ returns XDP_PASS: the mirrored traffic itself is never modified or dropped.
 Alongside the pcapng file, nsmbit writes a .meta.json session contract and,
 when --stats-json is given, a .stats.jsonl event stream for the analysis
 engine. Filtering happens in userspace; non-matching packets are not written
-but are still passed to the host.";
+but are still passed to the host.
+
+Settings may come from a TOML file (--config PATH, see nsmbit.toml.example)
+instead of the command line. Explicit command-line flags override the file.";
 
 const AFTER_HELP: &str = "\
 SIZES
   --max-file-size, --ring-buffer and --reserve-size accept a number with an
   optional B/KB/MB/GB/TB suffix (powers of 1024). Examples: 10GB, 512MB, 65536.
+  The same syntax is used by the corresponding keys in a --config file.
 
 FILTER
   Comma-separated conditions, all of which must match (logical AND):
     proto=tcp|udp|icmp   ip=ADDR   src_ip=ADDR   dst_ip=ADDR
     port=PORT   src_port=PORT   dst_port=PORT
-  and/or/not and parentheses are not supported.
+  and/or/not and parentheses are not supported. --no-filter clears a filter
+  configured in the file.
+
+CONFIG FILE
+  --config PATH loads defaults from a TOML file. Explicit command-line flags
+  override the file, which is why --iface and --output may be omitted when a
+  --config file supplies them. --check-config validates the effective settings
+  (syntax, ranges, filter and path writability) without attaching XDP,
+  requiring root, or creating pcapng/meta/stats files. It reports config_ok
+  and exits 0 when the configuration is usable.
 
 EXIT CODES
   0  normal stop (duration reached, file-size limit, SIGINT/SIGTERM)
-  2  invalid arguments or filter expression
+  2  invalid arguments, invalid configuration file or filter expression
   3  insufficient privileges (run with sudo)
   4  interface missing, XDP attach failed, or kernel older than Linux 5.18
   5  disk full / resource limit reached / write failure
@@ -72,14 +86,24 @@ pub enum Command {
 
 #[derive(Debug, Clone, Args)]
 pub struct CaptureArgs {
-    /// Mirror/SPAN network interface to attach XDP to.
-    #[arg(long, value_name = "IFACE")]
-    pub iface: String,
+    /// TOML configuration file. Explicit options override its values.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Validate the effective configuration and exit without capturing.
+    #[arg(long)]
+    pub check_config: bool,
+
+    /// Mirror/SPAN network interface to attach XDP to. Required unless the
+    /// --config file sets `iface`.
+    #[arg(long, value_name = "IFACE", required_unless_present = "config")]
+    pub iface: Option<String>,
 
     /// Output pcapng file. `<output>.meta.json` and, when requested,
-    /// `--stats-json` are written next to it.
-    #[arg(long, value_name = "PATH")]
-    pub output: PathBuf,
+    /// `--stats-json` are written next to it. Required unless the --config
+    /// file sets `output`.
+    #[arg(long, value_name = "PATH", required_unless_present = "config")]
+    pub output: Option<PathBuf>,
 
     /// Stop after this many seconds (1..=3600; default one hour).
     #[arg(
@@ -109,12 +133,20 @@ pub struct CaptureArgs {
     pub snaplen: u32,
 
     /// Userspace filter expression; omit to capture every packet.
-    #[arg(long, value_name = "EXPR")]
+    #[arg(long, value_name = "EXPR", conflicts_with = "no_filter")]
     pub filter: Option<String>,
 
+    /// Clear a filter configured in the --config file.
+    #[arg(long)]
+    pub no_filter: bool,
+
     /// Optional structured event log (`.stats.jsonl`).
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "no_stats")]
     pub stats_json: Option<PathBuf>,
+
+    /// Disable the stats event stream configured in the --config file.
+    #[arg(long)]
+    pub no_stats: bool,
 
     /// Ring buffer capacity: 64MB (default) or 128MB (maximum).
     #[arg(
@@ -136,7 +168,7 @@ pub struct CaptureArgs {
         long,
         value_name = "SECONDS",
         default_value_t = STATS_INTERVAL_SECONDS_DEFAULT,
-        value_parser = clap::value_parser!(u64).range(1..=300)
+        value_parser = clap::value_parser!(u64).range(1..=STATS_INTERVAL_SECONDS_MAX)
     )]
     pub stats_interval: u64,
 
@@ -144,6 +176,58 @@ pub struct CaptureArgs {
     /// promiscuous state either way.
     #[arg(long)]
     pub no_promisc: bool,
+}
+
+/// Which options the operator actually typed on the command line.
+///
+/// clap applies documentation defaults to `CaptureArgs`, so the struct alone
+/// cannot tell `--duration 3600` apart from an omitted `--duration`. Only the
+/// options listed here override the `--config` file; everything else keeps the
+/// value from the file (or the documented default when the file omits it).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExplicitFlags {
+    pub config: bool,
+    pub check_config: bool,
+    pub iface: bool,
+    pub output: bool,
+    pub duration: bool,
+    pub max_file_size: bool,
+    pub snaplen: bool,
+    pub filter: bool,
+    pub no_filter: bool,
+    pub stats_json: bool,
+    pub no_stats: bool,
+    pub ring_buffer: bool,
+    pub reserve_size: bool,
+    pub stats_interval: bool,
+    pub no_promisc: bool,
+}
+
+impl ExplicitFlags {
+    /// Reads the value source of every `capture` option from clap matches.
+    pub fn from_matches(matches: &ArgMatches) -> Self {
+        fn explicit(matches: &ArgMatches, id: &str) -> bool {
+            matches!(matches.value_source(id), Some(ValueSource::CommandLine))
+        }
+
+        Self {
+            config: explicit(matches, "config"),
+            check_config: explicit(matches, "check_config"),
+            iface: explicit(matches, "iface"),
+            output: explicit(matches, "output"),
+            duration: explicit(matches, "duration"),
+            max_file_size: explicit(matches, "max_file_size"),
+            snaplen: explicit(matches, "snaplen"),
+            filter: explicit(matches, "filter"),
+            no_filter: explicit(matches, "no_filter"),
+            stats_json: explicit(matches, "stats_json"),
+            no_stats: explicit(matches, "no_stats"),
+            ring_buffer: explicit(matches, "ring_buffer"),
+            reserve_size: explicit(matches, "reserve_size"),
+            stats_interval: explicit(matches, "stats_interval"),
+            no_promisc: explicit(matches, "no_promisc"),
+        }
+    }
 }
 
 fn parse_duration(raw: &str) -> Result<u64, String> {

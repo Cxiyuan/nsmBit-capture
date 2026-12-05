@@ -30,6 +30,7 @@ pub const MAX_DURATION_SECONDS: u64 = 3600;
 pub const DEFAULT_DURATION_SECONDS: u64 = 3600;
 pub const MAX_FILE_SIZE_BYTES_DEFAULT: u64 = 10 * 1024 * 1024 * 1024;
 pub const STATS_INTERVAL_SECONDS_DEFAULT: u64 = 5;
+pub const STATS_INTERVAL_SECONDS_MAX: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskSpace {
