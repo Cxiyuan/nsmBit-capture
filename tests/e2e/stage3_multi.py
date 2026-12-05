@@ -1,0 +1,1287 @@
+#!/usr/bin/env python3
+"""Stage-3 multi-port, resource-budget and P2 #4/#5 end-to-end tests.
+
+Every scenario runs as root on a GitHub-hosted Ubuntu runner and drives the
+real `nsmbit` binary against real veth/netns pairs. Ports are wired as
+independent veth pairs with no IP addresses: frames are built and sent with
+AF_PACKET so the host kernel cannot answer them and pollute the captures.
+Traffic for each port carries a distinct port id, source/destination IP, UDP
+port and payload, so cross-port contamination is visible in the pcapng itself,
+in each port's meta/stats files and in the process summary.
+
+Scenarios:
+  two-port       two veth pairs send 40/35 different numbered UDP frames
+                 concurrently. Each pcapng contains exactly its own frames in
+                 order, nothing from the other port. Each port has its own
+                 meta/stats with schema v1, a distinct session id and
+                 stats.shutdown_drops. The aggregate line reports
+                 ports=2 started=2 failed=0 exit_code=0.
+  three-port     three veth pairs send 30/40/50 frames; same per-port
+                 isolation and schema checks, aggregate ring 3 x 64MB = 192MB.
+  failure-isolation
+                 (a) a configured interface that does not exist fails that
+                     port only (exit 4); the other ports keep capturing and
+                     their data is intact;
+                 (b) a real XDP attach conflict on one port (a second capture
+                     already owns the interface) fails that port only with the
+                     documented exit 4 and `xdp off` hint; the already-running
+                     capture's files are not deleted;
+                 (c) a port whose output directory does not exist fails that
+                     port only (exit 2); the other port keeps capturing.
+  ring-budget-start
+                 the accepted aggregate ring configurations really start and
+                 report their capacities: 128MB+64MB and 3 x 64MB. Process
+                 RSS is sampled after startup against the 512 MiB hard limit.
+  rss-aggregate  a test-only LD_PRELOAD fixture makes the process resident set
+                 exceed 512 MiB; the aggregate guard must stop all ports with
+                 exit 5, a message that names the memory hard limit, and
+                 terminal meta/pcapng files. No silent stop.
+  cpu-aggregate  a test-only LD_PRELOAD fixture burns CPU in several threads;
+                 the aggregate monitor must stop all ports with exit 5 after
+                 three one-second samples above the two-core budget and write
+                 exit_reason=resource_limit for every port. No silent stop.
+  shutdown-drops P2 #4 regression: 128MB ring, consumer frozen while 70000
+                 2048-byte frames arrive, then SIGTERM+SIGCONT. A test-only
+                 LD_PRELOAD fixture adds a per-write delay on regular files
+                 (a slow output device) so the bounded 250ms drain cannot empty
+                 the ring. The records left after the producer is detached must
+                 be counted as stats.shutdown_drops in the summary, meta and
+                 stats stop event, with the warning on stderr. The fixture
+                 changes storage timing only; the product code under test is
+                 unchanged.
+
+There is no skip path. Failures leave logs, pcapng/meta/stats and JSON
+evidence in the artifact directory.
+"""
+
+import argparse
+import glob
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+import traceback
+
+import stage1_e2e as stage1
+import xdp_e2e as base
+from pcapng import parse_pcapng
+from xdp_e2e import (
+    NET_HELPER,
+    Failure,
+    check,
+    parse_fields,
+    run,
+    wait_until,
+    write_bytes,
+    write_json,
+)
+
+RING_64 = 64 * 1024 * 1024
+RING_128 = 128 * 1024 * 1024
+MULTI_RING_BUDGET = 192 * 1024 * 1024
+MEMORY_LIMIT_MIB = 512
+
+MARKER = b"P3M"
+UDP_PAYLOAD_LEN = 64
+CUSTOM_ETHERTYPE = 0x88B5
+
+# 70000 * 2048 bytes is 143 MiB, enough to fill a 128 MiB ring even after the
+# kernel has applied flow/queue limits, so kernel_drops proves the ring was
+# saturated.
+SHUTDOWN_SEND_COUNT = 70000
+SHUTDOWN_FRAME_LEN = 2048
+SHUTDOWN_SLOW_WRITE_US = "500"
+
+
+class Context:
+    def __init__(self, args):
+        self.probe = os.path.abspath(args.nsmbit)
+        self.probe_style = "subcommand"
+        self.artifacts = os.path.abspath(args.artifacts)
+        self.os_label = args.os_label
+        self.suffix = "{:04x}".format(os.getpid() & 0xFFFF)
+        self.slow_write = (
+            os.path.abspath(args.slow_write) if args.slow_write else None
+        )
+        self.rss_preload = (
+            os.path.abspath(args.rss_preload) if args.rss_preload else None
+        )
+        self.cpu_preload = (
+            os.path.abspath(args.cpu_preload) if args.cpu_preload else None
+        )
+
+    def art(self, name):
+        return os.path.join(self.artifacts, name)
+
+
+# ---------------------------------------------------------------------------
+# Independent veth/netns topology
+# ---------------------------------------------------------------------------
+
+
+class PortTopology:
+    """One veth pair with the peer in a fresh netns; no IP stack involved.
+
+    Plain IP addressing is deliberately not configured. Frames are injected
+    with AF_PACKET and carry TEST-NET addresses that are not assigned anywhere,
+    so the host cannot emit ICMP replies or ARP into the port under test.
+    """
+
+    def __init__(self, context, tag, index, mtu=9000):
+        self.context = context
+        self.ns = "nsmbit3-{}-{}-{}".format(tag, index, context.suffix)
+        self.host_if = "h3{}{}{}".format(tag, index, context.suffix)
+        self.ns_if = "n3{}{}{}".format(tag, index, context.suffix)
+        self.host_mac = "02:6e:30:00:{:02x}:01".format(index & 0xFF)
+        self.ns_mac = "02:6e:30:00:{:02x}:02".format(index & 0xFF)
+        self.mtu = mtu
+        self.created = False
+
+    def _ns(self, *command):
+        return ["ip", "netns", "exec", self.ns] + list(command)
+
+    def create(self):
+        run(["ip", "netns", "add", self.ns])
+        self.created = True
+        run(
+            [
+                "ip",
+                "link",
+                "add",
+                self.host_if,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                self.ns_if,
+            ]
+        )
+        run(["ip", "link", "set", self.ns_if, "netns", self.ns])
+        run(["ip", "link", "set", "dev", self.host_if, "address", self.host_mac])
+        run(["ip", "link", "set", "dev", self.host_if, "mtu", str(self.mtu)])
+        run(self._ns("ip", "link", "set", "dev", self.ns_if,
+                     "address", self.ns_mac))
+        run(self._ns("ip", "link", "set", "dev", self.ns_if,
+                     "mtu", str(self.mtu)))
+        # No IP addresses and no IPv6: nothing but the injected frames can
+        # reach the XDP hook.
+        run(["sysctl", "-w",
+             "net.ipv6.conf.{}.disable_ipv6=1".format(self.host_if)])
+        run(self._ns("sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1"))
+        run(self._ns("sysctl", "-w", "net.ipv6.conf.default.disable_ipv6=1"))
+        run(self._ns("sysctl", "-w",
+                     "net.ipv6.conf.{}.disable_ipv6=1".format(self.ns_if)))
+        run(["ip", "link", "set", self.host_if, "up"])
+        run(self._ns("ip", "link", "set", self.ns_if, "up"))
+        run(self._ns("ip", "link", "set", "lo", "up"))
+
+    def destroy(self):
+        if not self.created:
+            return
+        base.run_quiet(["ip", "link", "set", self.host_if, "promisc", "off"])
+        base.run_quiet(["ip", "netns", "del", self.ns])
+        base.run_quiet(["ip", "link", "del", self.host_if])
+        self.created = False
+
+
+# ---------------------------------------------------------------------------
+# Frame construction, sending and log parsing
+# ---------------------------------------------------------------------------
+
+
+def internet_checksum(data):
+    total = 0
+    for index in range(0, len(data), 2):
+        total += (data[index] << 8) | data[index + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def udp_payload(port_index, sequence):
+    payload = (
+        MARKER
+        + bytes([port_index & 0xFF])
+        + struct.pack(">I", sequence)
+    )
+    filler = bytes(
+        ((port_index * 17 + sequence + index) & 0xFF)
+        for index in range(UDP_PAYLOAD_LEN - len(payload))
+    )
+    return payload + filler
+
+
+def udp_frame(topology, port_index, sequence):
+    source = bytes([203, 0, 113, (10 + port_index) & 0xFF])
+    destination = bytes([198, 51, 100, (10 + port_index) & 0xFF])
+    source_port = 41000 + port_index * 100
+    destination_port = 45000 + port_index * 100
+
+    payload = udp_payload(port_index, sequence)
+    udp = struct.pack(
+        ">HHHH", source_port, destination_port, 8 + len(payload), 0
+    ) + payload
+    header = bytearray(20)
+    header[0] = 0x45
+    header[2:4] = struct.pack(">H", 20 + len(udp))
+    header[4:6] = struct.pack(">H", 1)
+    header[6:8] = struct.pack(">H", 0x4000)
+    header[8] = 64
+    header[9] = 17
+    header[12:16] = source
+    header[16:20] = destination
+    header[10:12] = struct.pack(">H", internet_checksum(header))
+    ip_packet = bytes(header) + udp
+    return base.ethernet_frame(
+        topology.host_mac, topology.ns_mac, 0x0800, ip_packet
+    )
+
+
+def expected_destination_port(port_index):
+    return 45000 + port_index * 100
+
+
+def write_frame_dir(context, name, frames):
+    root = context.art(name)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    os.chmod(root, 0o700)
+    for index, frame in enumerate(frames):
+        write_bytes(os.path.join(root, "{:04d}.bin".format(index)), frame)
+    return root
+
+
+def send_frame_dirs(context, topologies, frame_dirs, tag):
+    """Send every port's frames concurrently so the ports are live together."""
+    processes = []
+    handles = []
+    try:
+        for index, (topology, frame_dir) in enumerate(
+            zip(topologies, frame_dirs)
+        ):
+            log_path = context.art("multi-{}-sender-{}.log".format(tag, index))
+            handle = base.open_private_log(log_path)
+            command = [
+                "ip", "netns", "exec", topology.ns,
+                sys.executable, NET_HELPER, "send-frames",
+                "--iface", topology.ns_if,
+                "--frame-dir", frame_dir,
+            ]
+            print("+ {}".format(" ".join(command)), flush=True)
+            processes.append(subprocess.Popen(
+                command, stdout=handle, stderr=subprocess.STDOUT))
+            handles.append((handle, log_path))
+        for index, process in enumerate(processes):
+            code = process.wait(timeout=180)
+            handle, log_path = handles[index]
+            handle.close()
+            if code != 0:
+                raise Failure(
+                    "port {} sender exited {}:\n{}".format(
+                        index, code, base.read_text(log_path)))
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        for handle, _log_path in handles:
+            if not handle.closed:
+                handle.close()
+
+
+def wait_for_startups(capture, ifaces, timeout=60):
+    def ready():
+        seen = {}
+        for line in capture.log().splitlines():
+            if line.startswith("backend=") and "interface=" in line:
+                fields = parse_fields(line)
+                seen[fields.get("interface")] = fields
+        if capture.process.poll() is not None:
+            raise Failure(
+                "capture exited with code {} before all ports started:\n{}".format(
+                    capture.process.returncode, capture.log()))
+        missing = [iface for iface in ifaces if iface not in seen]
+        if missing:
+            return None
+        return seen
+
+    return wait_until(
+        ready, timeout, "startup lines for ports {}".format(list(ifaces))
+    )
+
+
+def wait_for_port_packets(capture, iface, count, timeout=45):
+    def ready():
+        if capture.process.poll() is not None:
+            raise Failure(
+                "capture exited with code {} before {} reported {} packets:\n{}".format(
+                    capture.process.returncode, iface, count, capture.log()))
+        for line in capture.log().splitlines():
+            if not line.startswith("stats "):
+                continue
+            fields = parse_fields(line)
+            if (fields.get("interface") == iface
+                    and fields.get("packets") == str(count)):
+                return True
+        return False
+
+    return wait_until(
+        ready, timeout,
+        "port {} to report {} captured packets".format(iface, count),
+    )
+
+
+def aggregate_from_log(log):
+    for line in log.splitlines():
+        if line.startswith("capture_aggregate "):
+            return parse_fields(line)
+    return None
+
+
+def summary_for_output(log, output):
+    for line in log.splitlines():
+        if line.startswith("capture_complete "):
+            fields = parse_fields(line)
+            if fields.get("pcapng") == output:
+                return fields
+    return None
+
+
+def meta_path(output):
+    return os.path.splitext(output)[0] + ".meta.json"
+
+
+def partial_paths(output):
+    parent = os.path.dirname(output) or "."
+    base_name = os.path.basename(output)
+    return (
+        glob.glob(os.path.join(parent, base_name + ".partial.*"))
+        + glob.glob(os.path.join(parent, "." + base_name + ".partial.*"))
+    )
+
+
+def capture_files(output, stats_path=None):
+    candidates = [output, meta_path(output)]
+    if stats_path:
+        candidates.append(stats_path)
+    candidates.extend(partial_paths(output))
+    return [path for path in candidates if os.path.lexists(path)]
+
+
+def assert_no_capture_files(output, label, stats_path=None):
+    leftovers = capture_files(output, stats_path)
+    check(not leftovers,
+          "{} created capture artefacts: {}".format(label, leftovers))
+
+
+# ---------------------------------------------------------------------------
+# Configuration files
+# ---------------------------------------------------------------------------
+
+
+def toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return json.dumps(value)
+
+
+def write_multi_config(context, name, ports, shared):
+    lines = []
+    for key, value in shared.items():
+        lines.append("{} = {}".format(key, toml_value(value)))
+    for port in ports:
+        lines.append("")
+        lines.append("[[capture]]")
+        for key, value in port.items():
+            lines.append("{} = {}".format(key, toml_value(value)))
+    text = "\n".join(lines) + "\n"
+    path = context.art(name)
+    stage1.write_text_private(path, text)
+    return path
+
+
+def base_port(topology, output, stats_path, ring="64MB", snaplen=9000):
+    return {
+        "iface": topology.host_if,
+        "output": output,
+        "snaplen": snaplen,
+        "ring_buffer": ring,
+        "stats": True,
+        "stats_path": stats_path,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-port assertions
+# ---------------------------------------------------------------------------
+
+
+def assert_port_output(topology, output, stats_path, mode, count,
+                       ring_bytes, port_index):
+    info = parse_pcapng(output)
+    check(info["has_shb"], "{} has no section header block".format(output))
+    check(info["interfaces"] and info["interfaces"][0]["link_type"] == 1,
+          "{} is not an Ethernet pcapng: {}".format(
+              output, info["interfaces"]))
+    check(info["interfaces"][0]["snaplen"] == 9000,
+          "{} IDB snaplen is {}".format(
+              output, info["interfaces"][0]["snaplen"]))
+    check(len(info["packets"]) == count,
+          "{} contains {} packets, expected {}".format(
+              output, len(info["packets"]), count))
+
+    expected_port = expected_destination_port(port_index)
+    previous_timestamp = -1
+    for index, packet in enumerate(info["packets"]):
+        frame = packet["data"]
+        check(packet["captured_len"] == len(frame),
+              "{} record {} captured_len mismatch".format(output, index))
+        check(packet["original_len"] == len(frame),
+              "{} record {} original_len {} differs from frame length {}".format(
+                  output, index, packet["original_len"], len(frame)))
+        check(packet["timestamp_us"] >= previous_timestamp,
+              "{} record {} timestamp went backwards".format(output, index))
+        previous_timestamp = packet["timestamp_us"]
+        check(frame[:6] == stage1.mac_bytes(topology.host_mac),
+              "{} record {} destination MAC is not this port's host MAC".format(
+                  output, index))
+        parsed = base.parse_udp_frame(frame)
+        check(parsed is not None,
+              "{} record {} is not IPv4/UDP: {}".format(
+                  output, index, frame[:32].hex()))
+        _source_port, destination_port, payload = parsed
+        check(destination_port == expected_port,
+              "{} record {} destination port {} is not this port's {}; "
+              "cross-port contamination".format(
+                  output, index, destination_port, expected_port))
+        check(payload == udp_payload(port_index, index),
+              "{} record {} payload/order does not match port {} sequence {}".format(
+                  output, index, port_index, index))
+    stage1.assert_file_mode(output, 0o600, "{} pcapng".format(output))
+
+    meta = stage1.assert_final_meta(
+        meta_path(output), count, "signal", mode, topology.host_if,
+        expected_drops=None, expected_ring_bytes=ring_bytes,
+        expected_snaplen=9000,
+    )
+    check(meta.get("interface") == topology.host_if,
+          "{} meta interface is {!r}".format(output, meta.get("interface")))
+    check(meta["stats"].get("shutdown_drops") is not None,
+          "{} meta is missing stats.shutdown_drops".format(output))
+    check(isinstance(meta["stats"]["shutdown_drops"], int)
+          and meta["stats"]["shutdown_drops"] >= 0,
+          "{} meta stats.shutdown_drops is not a non-negative int: {!r}".format(
+              output, meta["stats"].get("shutdown_drops")))
+    check(meta.get("files", {}).get("pcapng") == output,
+          "{} meta files.pcapng is {!r}".format(
+              output, meta.get("files", {}).get("pcapng")))
+    check(meta.get("files", {}).get("stats_jsonl") == stats_path,
+          "{} meta files.stats_jsonl is {!r}".format(
+              output, meta.get("files", {}).get("stats_jsonl")))
+
+    events = stage1.assert_stats_events(stats_path, meta, "signal", count)
+    for event in events:
+        stats = event.get("stats")
+        if isinstance(stats, dict):
+            check(isinstance(stats.get("shutdown_drops"), int),
+                  "{} event {!r} lacks an int stats.shutdown_drops".format(
+                      stats_path, event.get("event")))
+    stop = events[-1]
+    check(stop["stats"].get("shutdown_drops")
+          == meta["stats"].get("shutdown_drops"),
+          "{} stop shutdown_drops {!r} differs from meta {!r}".format(
+              stats_path, stop["stats"].get("shutdown_drops"),
+              meta["stats"].get("shutdown_drops")))
+    return meta
+
+
+def assert_aggregate(log, ports, started, failed, exit_code, ring_total,
+                     max_file_total=None):
+    aggregate = aggregate_from_log(log)
+    check(aggregate is not None,
+          "capture has no capture_aggregate line:\n{}".format(log))
+    check(aggregate.get("ports") == str(ports),
+          "aggregate ports is {!r}, expected {}:\n{}".format(
+              aggregate.get("ports"), ports, log))
+    check(aggregate.get("started") == str(started),
+          "aggregate started is {!r}, expected {}:\n{}".format(
+              aggregate.get("started"), started, log))
+    check(aggregate.get("failed") == str(failed),
+          "aggregate failed is {!r}, expected {}:\n{}".format(
+              aggregate.get("failed"), failed, log))
+    check(aggregate.get("exit_code") == str(exit_code),
+          "aggregate exit_code is {!r}, expected {}:\n{}".format(
+              aggregate.get("exit_code"), exit_code, log))
+    check(aggregate.get("ring_buffer_bytes_total") == str(ring_total),
+          "aggregate ring total is {!r}, expected {}:\n{}".format(
+              aggregate.get("ring_buffer_bytes_total"), ring_total, log))
+    if max_file_total is not None:
+        check(aggregate.get("max_file_bytes_total") == str(max_file_total),
+              "aggregate max_file total is {!r}, expected {}:\n{}".format(
+                  aggregate.get("max_file_bytes_total"), max_file_total, log))
+    return aggregate
+
+
+# ---------------------------------------------------------------------------
+# Multi-port capture helper
+# ---------------------------------------------------------------------------
+
+
+def run_multi_case(context, tag, counts, rings, check_rss=True):
+    topologies = []
+    capture = None
+    try:
+        topologies = [
+            PortTopology(context, tag, index) for index in range(len(counts))
+        ]
+        for topology in topologies:
+            topology.create()
+
+        outputs = []
+        stats_paths = []
+        ports = []
+        frame_dirs = []
+        for index, (topology, count, ring) in enumerate(
+            zip(topologies, counts, rings)
+        ):
+            output = context.art("multi-{}-{}.pcapng".format(tag, index))
+            stats_path = context.art(
+                "multi-{}-{}.stats.jsonl".format(tag, index))
+            outputs.append(output)
+            stats_paths.append(stats_path)
+            ports.append(base_port(topology, output, stats_path, ring=ring))
+            frames = [
+                udp_frame(topology, index, sequence)
+                for sequence in range(count)
+            ]
+            frame_dirs.append(write_frame_dir(
+                context, "multi-{}-{}.frames".format(tag, index), frames))
+
+        config_path = write_multi_config(
+            context,
+            "multi-{}.toml".format(tag),
+            ports,
+            {
+                "duration": 60,
+                "reserve_size": "0",
+                "stats_interval": 1,
+            },
+        )
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("multi-{}.log".format(tag)),
+        )
+        ifaces = [topology.host_if for topology in topologies]
+        startups = wait_for_startups(capture, ifaces)
+        modes = {}
+        for index, topology in enumerate(topologies):
+            fields = startups[topology.host_if]
+            check(fields.get("backend") == "aya",
+                  "{} startup backend is {!r}".format(
+                      topology.host_if, fields.get("backend")))
+            check(fields.get("ring_buffer_bytes") == str(rings[index]),
+                  "{} startup ring_buffer_bytes is {!r}, expected {}".format(
+                      topology.host_if, fields.get("ring_buffer_bytes"),
+                      rings[index]))
+            check(fields.get("snaplen") == "9000",
+                  "{} startup snaplen is {!r}".format(
+                      topology.host_if, fields.get("snaplen")))
+            modes[topology.host_if] = fields.get("mode")
+            check(modes[topology.host_if] in ("native", "generic"),
+                  "{} reported an unknown XDP mode".format(topology.host_if))
+
+        rss_mib = None
+        if check_rss:
+            # Measurement window: the ring is mapped before the startup line,
+            # so one second later the resident set is representative.
+            time.sleep(1.0)
+            rss_mib = stage1.process_rss_mib(capture.pid)
+            check(rss_mib is not None,
+                  "VmRSS is unavailable for pid {}".format(capture.pid))
+            check(rss_mib < MEMORY_LIMIT_MIB,
+                  "aggregate startup RSS {:.1f} MiB exceeds the {} MiB hard "
+                  "limit with rings {}".format(
+                      rss_mib, MEMORY_LIMIT_MIB, rings))
+
+        send_frame_dirs(context, topologies, frame_dirs, tag)
+        for index, topology in enumerate(topologies):
+            wait_for_port_packets(
+                capture, topology.host_if, counts[index])
+
+        capture.send_signal(signal.SIGTERM)
+        code = capture.wait(90)
+        log = capture.log()
+        check(code == 0,
+              "multi {} exited {}, expected 0:\n{}".format(tag, code, log))
+
+        ring_total = sum(rings)
+        max_file_total = 10737418240 * len(rings)
+        assert_aggregate(
+            log, len(counts), len(counts), 0, 0, ring_total,
+            max_file_total=max_file_total,
+        )
+        session_ids = set()
+        details = []
+        for index, topology in enumerate(topologies):
+            meta = assert_port_output(
+                topology, outputs[index], stats_paths[index],
+                modes[topology.host_if], counts[index], rings[index], index,
+            )
+            session_id = meta.get("session_id")
+            check(session_id not in session_ids,
+                  "port {} reuses session_id {} from another port".format(
+                      index, session_id))
+            session_ids.add(session_id)
+            details.append({
+                "iface": topology.host_if,
+                "output": outputs[index],
+                "packets": counts[index],
+                "ring_bytes": rings[index],
+                "session_id": session_id,
+                "exit_reason": meta.get("exit_reason"),
+                "shutdown_drops": meta["stats"]["shutdown_drops"],
+            })
+        return {
+            "ports": len(counts),
+            "rings": rings,
+            "ring_total": ring_total,
+            "startup_rss_mib": rss_mib,
+            "ports_detail": details,
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        for topology in topologies:
+            topology.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Scenarios
+# ---------------------------------------------------------------------------
+
+
+def scenario_two_port(context):
+    return run_multi_case(
+        context, "2a", counts=[40, 35], rings=[RING_64, RING_64])
+
+
+def scenario_three_port(context):
+    return run_multi_case(
+        context, "3a", counts=[30, 40, 50],
+        rings=[RING_64, RING_64, RING_64])
+
+
+def _missing_interface_case(context):
+    topology_a = PortTopology(context, "fa", 0)
+    topology_c = PortTopology(context, "fc", 2)
+    capture = None
+    try:
+        topology_a.create()
+        topology_c.create()
+        missing_iface = "n3miss{}".format(context.suffix)
+        output_a = context.art("failure-missing-a.pcapng")
+        stats_a = context.art("failure-missing-a.stats.jsonl")
+        output_missing = context.art("failure-missing-b.pcapng")
+        output_c = context.art("failure-missing-c.pcapng")
+        stats_c = context.art("failure-missing-c.stats.jsonl")
+        ports = [
+            base_port(topology_a, output_a, stats_a),
+            {
+                "iface": missing_iface,
+                "output": output_missing,
+                "ring_buffer": "64MB",
+            },
+            base_port(topology_c, output_c, stats_c),
+        ]
+        config_path = write_multi_config(
+            context, "failure-missing.toml", ports,
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+        )
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("failure-missing.log"),
+        )
+        startups = wait_for_startups(
+            capture, [topology_a.host_if, topology_c.host_if])
+        modes = {
+            topology_a.host_if: startups[topology_a.host_if].get("mode"),
+            topology_c.host_if: startups[topology_c.host_if].get("mode"),
+        }
+        frames_a = [udp_frame(topology_a, 0, seq) for seq in range(20)]
+        frames_c = [udp_frame(topology_c, 2, seq) for seq in range(15)]
+        dir_a = write_frame_dir(context, "failure-missing-a.frames", frames_a)
+        dir_c = write_frame_dir(context, "failure-missing-c.frames", frames_c)
+        send_frame_dirs(
+            context, [topology_a, topology_c], [dir_a, dir_c], "failure-missing")
+        wait_for_port_packets(capture, topology_a.host_if, 20)
+        wait_for_port_packets(capture, topology_c.host_if, 15)
+        capture.send_signal(signal.SIGTERM)
+        code = capture.wait(90)
+        log = capture.log()
+        check(code == 4,
+              "missing-interface multi exited {}, expected 4:\n{}".format(
+                  code, log))
+        check("error: capture port {}".format(missing_iface) in log,
+              "the failure does not name the missing port:\n{}".format(log))
+        check("does not exist" in log,
+              "the failure does not explain the missing interface:\n{}".format(
+                  log))
+        assert_aggregate(log, 3, 2, 1, 4, 3 * RING_64)
+        assert_no_capture_files(output_missing, "missing-interface port")
+        meta_a = assert_port_output(
+            topology_a, output_a, stats_a, modes[topology_a.host_if],
+            20, RING_64, 0)
+        meta_c = assert_port_output(
+            topology_c, output_c, stats_c, modes[topology_c.host_if],
+            15, RING_64, 2)
+        return {
+            "missing_iface": missing_iface,
+            "exit": code,
+            "captured_ports": [meta_a["interface"], meta_c["interface"]],
+            "missing_artifacts": "none",
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        topology_a.destroy()
+        topology_c.destroy()
+
+
+def _attach_conflict_case(context):
+    topology_a = PortTopology(context, "ga", 0)
+    topology_b = PortTopology(context, "gb", 1)
+    blocker = None
+    capture = None
+    try:
+        topology_a.create()
+        topology_b.create()
+        blocker_output = context.art("failure-attach-blocker-b.pcapng")
+        blocker = stage1.start_capture(
+            context, topology_b.host_if, blocker_output,
+            "failure-attach-blocker-b.log", duration=120,
+        )
+        stage1.startup_fields(blocker, topology_b.host_if, 9000, RING_64)
+
+        output_a = context.art("failure-attach-a.pcapng")
+        stats_a = context.art("failure-attach-a.stats.jsonl")
+        output_b = context.art("failure-attach-multi-b.pcapng")
+        stats_b = context.art("failure-attach-multi-b.stats.jsonl")
+        ports = [
+            base_port(topology_a, output_a, stats_a),
+            base_port(topology_b, output_b, stats_b),
+        ]
+        config_path = write_multi_config(
+            context, "failure-attach.toml", ports,
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+        )
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("failure-attach.log"),
+        )
+        startups = wait_for_startups(capture, [topology_a.host_if], timeout=45)
+        mode_a = startups[topology_a.host_if].get("mode")
+        frames_a = [udp_frame(topology_a, 0, seq) for seq in range(12)]
+        dir_a = write_frame_dir(context, "failure-attach-a.frames", frames_a)
+        send_frame_dirs(context, [topology_a], [dir_a], "failure-attach")
+        wait_for_port_packets(capture, topology_a.host_if, 12)
+        capture.send_signal(signal.SIGTERM)
+        code = capture.wait(90)
+        log = capture.log()
+        check(code == 4,
+              "attach-conflict multi exited {}, expected 4:\n{}".format(
+                  code, log))
+        check("already attached" in log,
+              "the attach failure does not say the interface is already "
+              "attached:\n{}".format(log))
+        check(topology_b.host_if in log,
+              "the attach failure does not name the conflicting port:\n{}".format(
+                  log))
+        check("xdp off" in log,
+              "the attach failure does not give the documented `xdp off` "
+              "hint:\n{}".format(log))
+        assert_aggregate(log, 2, 1, 1, 4, 2 * RING_64)
+        assert_no_capture_files(output_b, "attach-conflict port", stats_b)
+        assert_port_output(
+            topology_a, output_a, stats_a, mode_a, 12, RING_64, 0)
+
+        # The pre-existing capture must still be alive and its final files
+        # must be intact after the failed multi run. Its pcapng only appears
+        # when that capture finalises, so stop it first and then read the
+        # published file; deleting either file by the failed run would fail
+        # here.
+        check(blocker.alive(),
+              "the failed multi run stopped the already-running capture")
+        blocker.send_signal(signal.SIGTERM)
+        blocker_code = blocker.wait(60)
+        check(blocker_code == 0,
+              "the pre-existing capture exited {} after the multi run:\n{}".format(
+                  blocker_code, blocker.log()))
+        check(os.path.isfile(blocker_output),
+              "the failed multi run deleted the already-running capture's "
+              "pcapng {}".format(blocker_output))
+        blocker_info = parse_pcapng(blocker_output)
+        check(blocker_info["has_shb"],
+              "the already-running capture's pcapng became invalid")
+        check(os.path.isfile(meta_path(blocker_output)),
+              "the already-running capture's meta was deleted")
+        return {
+            "exit": code,
+            "conflict_iface": topology_b.host_if,
+            "started_ports": 1,
+            "blocker_files_intact": True,
+        }
+    finally:
+        if blocker is not None:
+            blocker.stop()
+        if capture is not None:
+            capture.stop()
+        topology_a.destroy()
+        topology_b.destroy()
+
+
+def _missing_output_directory_case(context):
+    topology_a = PortTopology(context, "ha", 0)
+    topology_b = PortTopology(context, "hb", 1)
+    capture = None
+    try:
+        topology_a.create()
+        topology_b.create()
+        output_a = context.art("failure-dir-a.pcapng")
+        stats_a = context.art("failure-dir-a.stats.jsonl")
+        missing_parent = os.path.join(
+            context.artifacts, "missing-output-dir-{}".format(context.suffix))
+        output_b = os.path.join(missing_parent, "b.pcapng")
+        check(not os.path.exists(missing_parent),
+              "internal error: the missing output directory exists")
+        # No stats path here: a stats parent that does not exist would be a
+        # configuration error before startup and would not exercise the
+        # per-port output-directory failure isolation.
+        ports = [
+            base_port(topology_a, output_a, stats_a),
+            {
+                "iface": topology_b.host_if,
+                "output": output_b,
+                "ring_buffer": "64MB",
+            },
+        ]
+        config_path = write_multi_config(
+            context, "failure-dir.toml", ports,
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+        )
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("failure-dir.log"),
+        )
+        startups = wait_for_startups(capture, [topology_a.host_if], timeout=45)
+        mode_a = startups[topology_a.host_if].get("mode")
+        frames_a = [udp_frame(topology_a, 0, seq) for seq in range(10)]
+        dir_a = write_frame_dir(context, "failure-dir-a.frames", frames_a)
+        send_frame_dirs(context, [topology_a], [dir_a], "failure-dir")
+        wait_for_port_packets(capture, topology_a.host_if, 10)
+        capture.send_signal(signal.SIGTERM)
+        code = capture.wait(90)
+        log = capture.log()
+        check(code == 2,
+              "missing-output-dir multi exited {}, expected 2:\n{}".format(
+                  code, log))
+        check("output directory" in log and "does not exist" in log,
+              "the failure does not explain the missing output directory:\n{}".format(
+                  log))
+        assert_aggregate(log, 2, 1, 1, 2, 2 * RING_64)
+        assert_no_capture_files(output_b, "missing-output-dir port")
+        assert_port_output(
+            topology_a, output_a, stats_a, mode_a, 10, RING_64, 0)
+        return {"exit": code, "missing_parent": missing_parent}
+    finally:
+        if capture is not None:
+            capture.stop()
+        topology_a.destroy()
+        topology_b.destroy()
+
+
+def scenario_failure_isolation(context):
+    return {
+        "missing_interface": _missing_interface_case(context),
+        "attach_conflict": _attach_conflict_case(context),
+        "missing_output_directory": _missing_output_directory_case(context),
+    }
+
+
+def scenario_ring_budget_start(context):
+    two = run_multi_case(
+        context, "rb2", counts=[1, 1], rings=[RING_128, RING_64])
+    three = run_multi_case(
+        context, "rb3", counts=[1, 1, 1],
+        rings=[RING_64, RING_64, RING_64])
+    check(two["ring_total"] == MULTI_RING_BUDGET,
+          "128MB+64MB total is {}, expected {}".format(
+              two["ring_total"], MULTI_RING_BUDGET))
+    check(three["ring_total"] == MULTI_RING_BUDGET,
+          "3x64MB total is {}, expected {}".format(
+              three["ring_total"], MULTI_RING_BUDGET))
+    return {"two_ports": two, "three_ports": three}
+
+
+def _start_limited_case(context, tag, env, ifaces_count=2):
+    topologies = [PortTopology(context, tag, index)
+                  for index in range(ifaces_count)]
+    capture = None
+    try:
+        for topology in topologies:
+            topology.create()
+        ports = []
+        outputs = []
+        stats_paths = []
+        for index, topology in enumerate(topologies):
+            output = context.art("{}-{}.pcapng".format(tag, index))
+            stats_path = context.art("{}-{}.stats.jsonl".format(tag, index))
+            outputs.append(output)
+            stats_paths.append(stats_path)
+            ports.append(base_port(topology, output, stats_path))
+        config_path = write_multi_config(
+            context, "{}.toml".format(tag), ports,
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+        )
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("{}.log".format(tag)), env=env,
+        )
+        code = capture.wait(90)
+        log = capture.log()
+        aggregate = assert_aggregate(
+            log, ifaces_count, ifaces_count, ifaces_count, 5,
+            ifaces_count * RING_64)
+        metas = []
+        for index, topology in enumerate(topologies):
+            meta_file_path = meta_path(outputs[index])
+            check(os.path.isfile(meta_file_path),
+                  "{} port {} meta is missing: {}".format(
+                      tag, index, meta_file_path))
+            meta = json.loads(base.read_text(meta_file_path))
+            check(meta.get("schema_version") == "1",
+                  "{} port {} meta schema_version is {!r}".format(
+                      tag, index, meta.get("schema_version")))
+            check(meta.get("tool_version") == stage1.TOOL_VERSION,
+                  "{} port {} meta tool_version is {!r}, expected {!r}".format(
+                      tag, index, meta.get("tool_version"),
+                      stage1.TOOL_VERSION))
+            check(meta.get("status") == "finished",
+                  "{} port {} meta status is {!r}".format(
+                      tag, index, meta.get("status")))
+            check(meta.get("interface") == topology.host_if,
+                  "{} port {} meta interface is {!r}".format(
+                      tag, index, meta.get("interface")))
+            check(meta.get("exit_reason") in ("resource_limit", "error"),
+                  "{} port {} meta exit_reason is {!r}".format(
+                      tag, index, meta.get("exit_reason")))
+            stats = meta.get("stats")
+            check(isinstance(stats, dict),
+                  "{} port {} meta stats is not an object".format(tag, index))
+            check(isinstance(stats.get("shutdown_drops"), int),
+                  "{} port {} meta lacks stats.shutdown_drops".format(
+                      tag, index))
+            # The pcapng must still be a complete file even when the guard
+            # stops the process.
+            info = parse_pcapng(outputs[index])
+            check(info["has_shb"],
+                  "{} port {} pcapng is not finalised".format(tag, index))
+            check(not partial_paths(outputs[index]),
+                  "{} port {} left partial files after the safe stop".format(
+                      tag, index))
+            metas.append(meta)
+        return {
+            "exit": code,
+            "log": log,
+            "aggregate": aggregate,
+            "metas": metas,
+            "outputs": outputs,
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        for topology in topologies:
+            topology.destroy()
+
+
+def scenario_rss_aggregate(context):
+    check(context.rss_preload is not None,
+          "rss-aggregate requires --rss-preload "
+          "(built from tests/e2e/rss_pressure.c)")
+    check(os.path.isfile(context.rss_preload),
+          "rss preload library is missing: {}".format(context.rss_preload))
+    env = os.environ.copy()
+    env["LD_PRELOAD"] = context.rss_preload
+    env["NSMBIT_RSS_PRESSURE"] = "1"
+    result = _start_limited_case(context, "rss", env)
+    code = result["exit"]
+    log = result["log"]
+    check(code == 5,
+          "rss-aggregate exited {}, expected 5:\n{}".format(code, log))
+    check("resident memory" in log,
+          "rss-aggregate did not report resident memory:\n{}".format(log))
+    check("512" in log and "hard limit" in log,
+          "rss-aggregate did not name the 512 MiB hard limit:\n{}".format(log))
+    reasons = []
+    for meta in result["metas"]:
+        reason = meta.get("exit_reason")
+        check(reason in ("resource_limit", "error"),
+              "rss-aggregate meta exit_reason is {!r}".format(reason))
+        if reason == "error":
+            check("resident memory" in (meta.get("error") or "").lower(),
+                  "rss-aggregate error meta does not explain the memory "
+                  "stop: {!r}".format(meta.get("error")))
+        reasons.append(reason)
+    # The aggregate monitor is the multi-port-only path; when it wins the race
+    # against the per-port health check the reason is resource_limit. Both are
+    # safe-stop paths and neither may be silent.
+    return {
+        "exit": code,
+        "exit_reasons": reasons,
+        "memory_limit_mib": MEMORY_LIMIT_MIB,
+    }
+
+
+def scenario_cpu_aggregate(context):
+    check(context.cpu_preload is not None,
+          "cpu-aggregate requires --cpu-preload "
+          "(built from tests/e2e/cpu_pressure.c)")
+    check(os.path.isfile(context.cpu_preload),
+          "cpu preload library is missing: {}".format(context.cpu_preload))
+    env = os.environ.copy()
+    env["LD_PRELOAD"] = context.cpu_preload
+    env["NSMBIT_CPU_PRESSURE"] = "1"
+    result = _start_limited_case(context, "cpu", env)
+    code = result["exit"]
+    log = result["log"]
+    check(code == 5,
+          "cpu-aggregate exited {}, expected 5:\n{}".format(code, log))
+    check("aggregate CPU" in log,
+          "cpu-aggregate did not report aggregate CPU:\n{}".format(log))
+    check("hard limit" in log,
+          "cpu-aggregate did not report the hard limit:\n{}".format(log))
+    check("stopping all capture ports" in log,
+          "cpu-aggregate did not report the safe stop:\n{}".format(log))
+    reasons = []
+    for meta in result["metas"]:
+        reason = meta.get("exit_reason")
+        check(reason == "resource_limit",
+              "cpu-aggregate meta exit_reason is {!r}, expected "
+              "resource_limit".format(reason))
+        check(meta.get("error") is None,
+              "cpu-aggregate clean resource stop carries error {!r}".format(
+                  meta.get("error")))
+        reasons.append(reason)
+    return {
+        "exit": code,
+        "exit_reasons": reasons,
+        "cpu_budget_cores": 2,
+    }
+
+
+def scenario_shutdown_drops(context):
+    check(context.slow_write is not None,
+          "shutdown-drops requires --slow-write "
+          "(built from tests/e2e/slow_write.c)")
+    check(os.path.isfile(context.slow_write),
+          "slow_write library is missing: {}".format(context.slow_write))
+    topology = PortTopology(context, "sd", 0)
+    capture = None
+    try:
+        topology.create()
+        output = context.art("shutdown-drops.pcapng")
+        stats = context.art("shutdown-drops.stats.jsonl")
+        frame = base.ethernet_frame(
+            topology.host_mac, topology.ns_mac, CUSTOM_ETHERTYPE,
+            b"NSMBSD" + bytes(index & 0xFF for index in range(
+                SHUTDOWN_FRAME_LEN - 14 - 6)))
+        check(len(frame) == SHUTDOWN_FRAME_LEN,
+              "internal error: shutdown frame is {} bytes".format(len(frame)))
+        frame_path = context.art("shutdown-drops.frame.bin")
+        write_bytes(frame_path, frame)
+
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = context.slow_write
+        env["NSMBIT_SLOW_WRITE_US"] = SHUTDOWN_SLOW_WRITE_US
+        capture = stage1.start_capture(
+            context, topology.host_if, output, "shutdown-drops.log",
+            duration=120, snaplen=9000, stats_json=stats, stats_interval=1,
+            ring_buffer="128MB", env=env,
+        )
+        fields = stage1.startup_fields(
+            capture, topology.host_if, 9000, RING_128)
+
+        # Freeze the consumer while 143 MiB of 2048-byte frames arrive: the
+        # 128 MiB ring is filled and the kernel starts counting ring drops.
+        capture.send_signal(signal.SIGSTOP)
+        base.wait_process_state(
+            capture.pid, "T", 15,
+            "capture to stop so the 128MB ring can be filled")
+        base.send_raw_burst(
+            context, topology, frame_path, SHUTDOWN_SEND_COUNT)
+
+        capture.send_signal(signal.SIGTERM)
+        capture.send_signal(signal.SIGCONT)
+        code = capture.wait(120)
+        log = capture.log()
+        check(code == 0,
+              "shutdown-drops capture exited {}, expected 0:\n{}".format(
+                  code, log))
+        check("250ms shutdown drain" in log,
+              "shutdown-drops did not report the bounded 250ms drain:\n{}".format(
+                  log))
+        check("counted as stats.shutdown_drops" in log,
+              "shutdown-drops did not say the backlog was counted:\n{}".format(
+                  log))
+
+        summary = base.summary_from_log(log)
+        check(summary is not None,
+              "shutdown-drops has no capture_complete:\n{}".format(log))
+        check(summary.get("reason") == "signal",
+              "shutdown-drops reason is {!r}, expected signal".format(
+                  summary.get("reason")))
+        shutdown_drops = int(summary.get("shutdown_drops", "-1"))
+        kernel_drops = int(summary.get("kernel_drops", "-1"))
+        captured = int(summary.get("packets", "-1"))
+        check(shutdown_drops > 0,
+              "shutdown-drops counted 0 records although the 128MB ring was "
+              "filled with slow writes:\n{}".format(log))
+        check(kernel_drops > 0,
+              "shutdown-drops did not overflow the 128MB ring "
+              "(kernel_drops={}):\n{}".format(kernel_drops, log))
+        check(captured + shutdown_drops + kernel_drops
+              <= SHUTDOWN_SEND_COUNT,
+              "shutdown-drops accounting exceeds the {} frames sent: "
+              "captured={} shutdown_drops={} kernel_drops={}".format(
+                  SHUTDOWN_SEND_COUNT, captured, shutdown_drops, kernel_drops))
+
+        meta = stage1.assert_final_meta(
+            stage1.meta_path(output), captured, "signal", fields["mode"],
+            topology.host_if, expected_drops=None,
+            expected_ring_bytes=RING_128, expected_snaplen=9000,
+        )
+        check(meta["stats"]["shutdown_drops"] == shutdown_drops,
+              "meta stats.shutdown_drops {} differs from the summary {}".format(
+                  meta["stats"]["shutdown_drops"], shutdown_drops))
+        events = stage1.assert_stats_events(
+            stats, meta, "signal", captured, require_stats_event=False)
+        stop = events[-1]
+        check(stop["stats"]["shutdown_drops"] == shutdown_drops,
+              "stats stop shutdown_drops {} differs from the summary {}".format(
+                  stop["stats"]["shutdown_drops"], shutdown_drops))
+        for event in events:
+            if isinstance(event.get("stats"), dict):
+                check(isinstance(event["stats"].get("shutdown_drops"), int),
+                      "stats event {!r} lacks shutdown_drops".format(
+                          event.get("event")))
+
+        info = parse_pcapng(output)
+        check(len(info["packets"]) == captured,
+              "pcapng has {} packets, summary says {}".format(
+                  len(info["packets"]), captured))
+        stage1.tcpdump_readable_check(output)
+        stage1.assert_clean_interface(topology, "shutdown-drops")
+        return {
+            "sent": SHUTDOWN_SEND_COUNT,
+            "captured": captured,
+            "kernel_drops": kernel_drops,
+            "shutdown_drops": shutdown_drops,
+            "slow_write_us": int(SHUTDOWN_SLOW_WRITE_US),
+            "ring_bytes": RING_128,
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        topology.destroy()
+
+
+SCENARIOS = {
+    "two-port": scenario_two_port,
+    "three-port": scenario_three_port,
+    "failure-isolation": scenario_failure_isolation,
+    "ring-budget-start": scenario_ring_budget_start,
+    "rss-aggregate": scenario_rss_aggregate,
+    "cpu-aggregate": scenario_cpu_aggregate,
+    "shutdown-drops": scenario_shutdown_drops,
+}
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="stage-3 multi-port, resource and shutdown tests")
+    parser.add_argument("--nsmbit", required=True)
+    parser.add_argument("--artifacts", required=True)
+    parser.add_argument(
+        "--scenario", action="append", choices=sorted(SCENARIOS),
+        dest="scenarios", required=True,
+    )
+    parser.add_argument(
+        "--slow-write",
+        help="test-only slow regular-file write LD_PRELOAD (shutdown-drops)")
+    parser.add_argument(
+        "--rss-preload",
+        help="test-only RSS pressure LD_PRELOAD (rss-aggregate)")
+    parser.add_argument(
+        "--cpu-preload",
+        help="test-only CPU pressure LD_PRELOAD (cpu-aggregate)")
+    parser.add_argument("--os-label", default=os.uname().release)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    if os.geteuid() != 0:
+        print("error: this test creates netns/veth and needs root",
+              file=sys.stderr)
+        return 2
+    if not os.path.isfile(args.nsmbit) or not os.access(args.nsmbit, os.X_OK):
+        print("error: nsmbit binary is missing or not executable: {}".format(
+            args.nsmbit), file=sys.stderr)
+        return 2
+    os.makedirs(args.artifacts, mode=0o700, exist_ok=True)
+    os.chmod(args.artifacts, 0o700)
+    context = Context(args)
+    stage1.TOOL_VERSION = stage1.probe_tool_version(context.probe)
+    base.prepare_host()
+
+    results = []
+    for name in args.scenarios:
+        try:
+            details = SCENARIOS[name](context)
+            results.append({"scenario": name, "status": "pass",
+                            "details": details})
+            print("[PASS] {}: {}".format(
+                name, json.dumps(details, sort_keys=True)), flush=True)
+        except Exception as error:  # noqa: BLE001 - every failure is recorded
+            results.append({
+                "scenario": name,
+                "status": "fail",
+                "error": str(error),
+                "traceback": traceback.format_exc(),
+            })
+            print("[FAIL] {}: {}".format(name, error), flush=True)
+
+    summary = {
+        "os_label": args.os_label,
+        "kernel": os.uname().release,
+        "nsmbit": context.probe,
+        "scenarios": [
+            {"scenario": item["scenario"], "status": item["status"]}
+            for item in results
+        ],
+        "failures": [item["scenario"] for item in results
+                     if item["status"] != "pass"],
+    }
+    write_json(os.path.join(args.artifacts, "results.json"), results)
+    write_json(os.path.join(args.artifacts, "summary.json"), summary)
+    failures = [item for item in results if item["status"] != "pass"]
+    print("stage3 multi summary: {} scenario(s), {} failure(s)".format(
+        len(results), len(failures)))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
