@@ -109,7 +109,8 @@ pub(super) fn run(
             Err(error) => {
                 eprintln!(
                     "error: capture port {} ({}): {error}",
-                    port.config.iface, port.config.output.display()
+                    port.config.iface,
+                    port.config.output.display()
                 );
                 codes.push(error.exit_code());
                 failed += 1;
@@ -138,12 +139,7 @@ pub(super) fn run(
                     iface,
                     scope.spawn(move || {
                         let _guard = guard;
-                        run_session(
-                            &port.config,
-                            &port.object,
-                            port.ifindex,
-                            port.reserve_bytes,
-                        )
+                        run_session(&port.config, &port.object, port.ifindex, port.reserve_bytes)
                     }),
                 ));
             }
@@ -226,18 +222,17 @@ fn plan(
             duration: file.duration,
             max_file_size: file.max_file_size.clone(),
             reserve_size: file.reserve_size.clone(),
-            ring_buffer: port.ring_buffer.clone().or_else(|| file.ring_buffer.clone()),
+            ring_buffer: port
+                .ring_buffer
+                .clone()
+                .or_else(|| file.ring_buffer.clone()),
             stats: port.stats,
             stats_path: port.stats_path.clone(),
             stats_interval: file.stats_interval,
         };
 
         let config = build_config(args, explicit, Some(&synthetic)).map_err(|error| {
-            usage(format!(
-                "capture port #{} ({}): {error}",
-                index + 1,
-                port.iface
-            ))
+            usage(format!("capture port #{} ({}): {error}", index + 1, port.iface))
         })?;
         let object = objects
             .iter()
@@ -260,10 +255,7 @@ fn plan(
 
 /// Rejects command-line options and top-level keys that would be ambiguous
 /// when several ports are configured.
-fn reject_ambiguous_inputs(
-    explicit: &ExplicitFlags,
-    file: &FileConfig,
-) -> Result<(), ProbeError> {
+fn reject_ambiguous_inputs(explicit: &ExplicitFlags, file: &FileConfig) -> Result<(), ProbeError> {
     if explicit.iface || explicit.output {
         return Err(usage(
             "a [[capture]] config defines its ports in the file; --iface and --output are \
@@ -412,11 +404,7 @@ impl Drop for ActiveGuard {
 ///
 /// Crossing a hard limit requests a process-wide stop; each port then finalises
 /// with a non-zero exit code and `resource_limit` / `disk_full` metadata.
-fn resource_monitor(
-    active: Arc<AtomicUsize>,
-    ports: Vec<MonitorPort>,
-    stats_interval: Duration,
-) {
+fn resource_monitor(active: Arc<AtomicUsize>, ports: Vec<MonitorPort>, stats_interval: Duration) {
     let start = Instant::now();
     let mut last_sample = Instant::now();
     let mut last_print = Instant::now();

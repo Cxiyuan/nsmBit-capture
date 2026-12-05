@@ -61,15 +61,7 @@ impl SessionInfo {
         start: SystemTime,
         elapsed: Duration,
     ) -> Result<(), ProbeError> {
-        self.write(&self.render(
-            stats,
-            start,
-            None,
-            elapsed.as_secs(),
-            None,
-            None,
-            0,
-        ))
+        self.write(&self.render(stats, start, None, elapsed.as_secs(), None, None, 0))
     }
 
     /// Final metadata without a shutdown backlog count (schema-v1 callers).

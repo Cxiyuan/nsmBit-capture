@@ -66,12 +66,7 @@ pub(crate) fn request_resource_stop(kind: u8) {
         kind,
         STOP_KIND_DISK | STOP_KIND_MEMORY | STOP_KIND_CPU
     ));
-    let _ = STOP_KIND.compare_exchange(
-        STOP_KIND_NONE,
-        kind,
-        Ordering::SeqCst,
-        Ordering::SeqCst,
-    );
+    let _ = STOP_KIND.compare_exchange(STOP_KIND_NONE, kind, Ordering::SeqCst, Ordering::SeqCst);
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 

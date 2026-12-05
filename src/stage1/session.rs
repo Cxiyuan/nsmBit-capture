@@ -218,7 +218,8 @@ fn build_config(
     let snaplen = if explicit.snaplen {
         args.snaplen
     } else {
-        file.and_then(|file| file.snaplen).unwrap_or(DEFAULT_SNAPLEN)
+        file.and_then(|file| file.snaplen)
+            .unwrap_or(DEFAULT_SNAPLEN)
     };
     if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
         return Err(usage(format!(
@@ -1025,8 +1026,9 @@ fn capture_loop(
             stats.drops = kernel_drops.saturating_add(stats.user_drops);
             let elapsed_seconds = start.elapsed().as_secs();
             println!(
-                "stats elapsed_seconds={elapsed_seconds} mode={} packets={} bytes={} drops={} \
-                 kernel_drops={kernel_drops} user_drops={} filtered={}",
+                "stats interface={} elapsed_seconds={elapsed_seconds} mode={} packets={} \
+                 bytes={} drops={} kernel_drops={kernel_drops} user_drops={} filtered={}",
+                config.iface,
                 backend.mode().as_str(),
                 stats.packets,
                 stats.bytes,
