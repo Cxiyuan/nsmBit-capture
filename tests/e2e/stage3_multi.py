@@ -41,16 +41,18 @@ Scenarios:
                  genuinely small 4 MiB tmpfs and jumbo frames fill it until the
                  kernel returns ENOSPC from write(2). The failed port must stop
                  only itself with exit_reason=error, report the write failure
-                 in meta/stats/log, keep the complete packets it captured before
-                 the failure (a truncated final block is tolerated and reported,
-                 never hidden), release XDP/promisc, and leave no partial file;
-                 the other port must keep capturing before and after the
-                 failure and keep complete pcapng/meta/stats. The aggregate is
-                 exit 5 / failed=1. A test-only LD_PRELOAD fixture releases a
-                 test-owned filler file after observing the real ENOSPC, so the
-                 terminal metadata (a sibling of the output file) can still be
-                 written on the same tmpfs; it never fakes the errno and never
-                 touches product data.
+                 in meta/stats/log, and never publish the requested final file:
+                 the captured bytes are kept under exactly one recoverable
+                 `<output>.partial.*` file that an independent reader can
+                 parse. A truncated final block is tolerated and reported as
+                 WARN, never hidden. It must release XDP/promisc; the other
+                 port must keep capturing before and after the failure and keep
+                 complete pcapng/meta/stats. The aggregate is exit 5 /
+                 failed=1. A test-only LD_PRELOAD fixture releases a test-owned
+                 filler file after observing the real ENOSPC, so the terminal
+                 metadata (a sibling of the output file) can still be written
+                 on the same tmpfs; it never fakes the errno and never touches
+                 product data.
   ring-budget-start
                  the accepted aggregate ring configurations really start and
                  report their capacities: 128MB+64MB and 3 x 64MB. Process
@@ -1285,10 +1287,11 @@ def _pcapng_write_isolation_case(context):
 
     Assertions:
       - B stops alone: exit_reason=error, meta/stats error names the pcapng
-        write failure, process stays alive for A.
-      - B keeps the complete frames it captured before the failure (a cut-off
-        final block is reported, not hidden), publishes the pcapng, leaves no
-        partial file, and releases XDP/promisc.
+        write failure and the partial path, process stays alive for A.
+      - The requested final output is NOT published. Exactly one
+        `<output>.partial.*` holds the bytes captured before the failure; an
+        independent reader parses its complete packets (a cut-off final block
+        is reported as WARN, not hidden). B releases XDP/promisc.
       - A keeps capturing after B failed and its pcapng/meta/stats are complete.
       - The aggregate is exit 5 / ports=2 / started=2 / failed=1.
     """
@@ -1401,24 +1404,34 @@ def _pcapng_write_isolation_case(context):
               "the kernel never returned ENOSPC for {}: the test filler was "
               "not released".format(output_b))
 
-        # B's pcapng must be published (no partial leak) and hold exactly the
-        # complete frames the product counted before the failed write. A
-        # cut-off final block is tolerated and reported, not hidden.
-        check(os.path.isfile(output_b),
-              "the failing port did not publish its pcapng {}".format(
-                  output_b))
-        check(not partial_paths(output_b),
-              "the failing port left partial pcapng files after ENOSPC: "
-              "{}".format(partial_paths(output_b)))
-        info_b, truncated_b = parse_pcapng_prefix(output_b)
+        # P3-1: a runtime pcapng write failure must never publish a file that
+        # may end in a truncated block under the requested name. The captured
+        # bytes survive under exactly one recoverable `.partial` sibling (the
+        # product's `<output>.partial.<pid>`), which an independent reader must
+        # be able to parse.
+        check(not os.path.lexists(output_b),
+              "the failing port published its requested pcapng {} even though "
+              "the packet write failed; a possibly truncated file must not be "
+              "renamed into place".format(output_b))
+        partial_files = partial_paths(output_b)
+        check(len(partial_files) == 1,
+              "the failing port must leave exactly one partial pcapng next to "
+              "{}; found {}".format(output_b, partial_files))
+        partial_b = partial_files[0]
+        check(os.path.getsize(partial_b) > 0,
+              "the failing port's partial pcapng {} is empty".format(partial_b))
+        stage1.assert_file_mode(
+            partial_b, 0o600, "{} partial pcapng".format(partial_b))
+        info_b, truncated_b = parse_pcapng_prefix(partial_b)
         check(info_b["has_shb"],
-              "the failing port's pcapng has no section header block")
+              "the failing port's partial pcapng has no section header block")
         check(info_b["interfaces"]
               and info_b["interfaces"][0]["link_type"] == 1,
-              "the failing port's pcapng is not an Ethernet pcapng")
+              "the failing port's partial pcapng is not an Ethernet pcapng")
         packets_b = len(info_b["packets"])
         check(packets_b > 0,
-              "the failing port preserved no complete packets before ENOSPC")
+              "the failing port's partial pcapng holds no complete packets "
+              "captured before ENOSPC")
         check(packets_b < PCAPNG_FAILURE_B_FRAMES,
               "the failing port captured all {} frames; the tmpfs never ran "
               "out of space".format(PCAPNG_FAILURE_B_FRAMES))
@@ -1435,16 +1448,42 @@ def _pcapng_write_isolation_case(context):
             check(packet["data"][14:20] == b"NSMPWF",
                   "the failing port's packet {} payload is not this port's".format(
                       index))
+
+        # Read the product's own count before asserting the rest of the meta,
+        # so the partial's complete blocks can be reconciled against it. A
+        # packet is counted only after its block write succeeds, so a write
+        # failure can truncate at most the one in-flight block: the durable
+        # partial must hold every counted packet but possibly the last one.
+        meta_pre = stage1.read_json(meta_path(output_b))
+        counted_b = meta_pre.get("stats", {}).get("packets")
+        check(isinstance(counted_b, int) and counted_b > 0,
+              "the failing port's meta stats.packets is not a positive int: "
+              "{!r}".format(counted_b))
+        check(packets_b <= counted_b,
+              "the failing port's partial pcapng holds {} complete packets but "
+              "the product counted only {}".format(packets_b, counted_b))
         if truncated_b:
+            missing_b = counted_b - packets_b
             print(
-                "[WARN] pcapng-write-isolation: the failing port's pcapng ends "
-                "with a truncated block after ENOSPC; all {} complete packets "
-                "are preserved".format(packets_b), flush=True)
+                "[WARN] pcapng-write-isolation: the failing port's partial "
+                "pcapng ends with a truncated block after ENOSPC; complete={} "
+                "counted={} truncated_tail=yes (at most the in-flight packet "
+                "is cut, nothing is hidden)".format(packets_b, counted_b),
+                flush=True)
+            check(missing_b <= 1,
+                  "the failing port's partial pcapng is missing {} counted "
+                  "packets; only the single in-flight block may be "
+                  "truncated".format(missing_b))
+        else:
+            check(packets_b == counted_b,
+                  "the failing port's partial pcapng has {} complete packets "
+                  "but the product counted {}; no truncated tail can explain "
+                  "the difference".format(packets_b, counted_b))
 
         meta_b = stage1.assert_final_meta(
-            meta_path(output_b), packets_b, "error", modes[topology_b.host_if],
-            topology_b.host_if, expected_ring_bytes=RING_64,
-            expect_error=True,
+            meta_path(output_b), counted_b, "error",
+            modes[topology_b.host_if], topology_b.host_if,
+            expected_ring_bytes=RING_64, expect_error=True,
         )
         error_b = meta_b.get("error") or ""
         check("failed to write packet" in error_b,
@@ -1454,16 +1493,29 @@ def _pcapng_write_isolation_case(context):
               or "os error 28" in error_b,
               "the failing port's meta does not name ENOSPC: {!r}".format(
                   error_b))
+        check(partial_b in error_b,
+              "the failing port's meta error does not name the kept partial "
+              "file {}: {!r}".format(partial_b, error_b))
+        check("was not published as {}".format(output_b) in error_b,
+              "the failing port's meta error does not state that {} was not "
+              "published: {!r}".format(output_b, error_b))
         events_b = stage1.assert_stats_events(
-            stats_b, meta_b, "error", packets_b,
+            stats_b, meta_b, "error", counted_b,
             require_stats_event=False, expect_error=True)
         error_events = [
             event for event in events_b if event.get("event") == "error"]
         check(error_events,
               "the failing port's stats journal has no error event")
-        check("failed to write packet" in (error_events[0].get("message") or ""),
+        error_message = error_events[0].get("message") or ""
+        check("failed to write packet" in error_message,
               "the failing port's stats error does not name the pcapng write "
-              "failure: {!r}".format(error_events[0].get("message")))
+              "failure: {!r}".format(error_message))
+        check(partial_b in error_message,
+              "the failing port's stats error does not name the kept partial "
+              "file {}: {!r}".format(partial_b, error_message))
+        check(error_events[0].get("exit_reason") == "error",
+              "the failing port's stats error exit_reason is {!r}, expected "
+              "error".format(error_events[0].get("exit_reason")))
 
         # A must still be capturing after B failed: send more frames and
         # require its packet counter to advance to the full total.
@@ -1495,19 +1547,38 @@ def _pcapng_write_isolation_case(context):
         check(summary_b.get("reason") == "error",
               "the failing port's capture_complete reason is {!r}, expected "
               "error:\n{}".format(summary_b.get("reason"), log))
-        check(summary_b.get("packets") == str(packets_b),
+        check(summary_b.get("packets") == str(counted_b),
               "the failing port's summary packets {!r} differ from the "
-              "preserved pcapng packets {}".format(
-                  summary_b.get("packets"), packets_b))
+              "product's counted packets {}".format(
+                  summary_b.get("packets"), counted_b))
         check("failed to write packet to {}".format(output_b) in log,
               "the pcapng write failure does not name the output file:\n{}".format(
                   log))
+        check("pcapng write failed at runtime" in log,
+              "the log does not state that the runtime pcapng write failed:\n"
+              "{}".format(log))
+        check("partial file {}".format(partial_b) in log,
+              "the log does not name the kept partial file {}:\n{}".format(
+                  partial_b, log))
+        check("was not published as {}".format(output_b) in log,
+              "the log does not state that {} was not published:\n{}".format(
+                  output_b, log))
         check("No space left on device" in log or "os error 28" in log,
               "the log does not name ENOSPC:\n{}".format(log))
         check("pcapng_enospc: kernel returned ENOSPC" in log,
               "the fixture did not observe a real kernel ENOSPC:\n{}".format(
                   log))
         assert_aggregate(log, 2, 2, 1, 5, 2 * RING_64)
+
+        # The final failure must not be "fixed up" during shutdown: the
+        # requested output stays absent and the single partial file survives
+        # the process exit as the recoverable copy.
+        check(not os.path.lexists(output_b),
+              "the requested output {} appeared after shutdown; the failed "
+              "port must never publish it".format(output_b))
+        check(partial_paths(output_b) == [partial_b],
+              "the partial pcapng {} did not survive shutdown unchanged; "
+              "found {}".format(partial_b, partial_paths(output_b)))
 
         # The failed port must not leave XDP attached or promisc enabled.
         stage1.assert_clean_interface(
@@ -1523,19 +1594,24 @@ def _pcapng_write_isolation_case(context):
             check(os.path.isfile(required),
                   "the healthy port's file {} was deleted".format(required))
 
-        # Preserve the failing port's evidence before the tmpfs is unmounted.
-        snapshot_pcapng = context.art("failure-pcapng-b.snapshot.pcapng")
+        # Preserve the failing port's recovered partial and meta before the
+        # tmpfs is unmounted; the requested final file intentionally does not
+        # exist to copy.
+        snapshot_partial = context.art(
+            "failure-pcapng-b.snapshot.partial.pcapng")
         snapshot_meta = context.art("failure-pcapng-b.snapshot.meta.json")
-        stage1.copy_private(output_b, snapshot_pcapng)
+        stage1.copy_private(partial_b, snapshot_partial)
         stage1.copy_private(meta_path(output_b), snapshot_meta)
         return {
             "exit": code,
             "failing_iface": topology_b.host_if,
             "failing_exit_reason": meta_b.get("exit_reason"),
-            "failing_packets": packets_b,
-            "failing_pcapng": output_b,
+            "failing_packets": counted_b,
+            "failing_complete_packets": packets_b,
+            "failing_published_final": False,
+            "failing_partial": partial_b,
+            "failing_partial_files": len(partial_files),
             "failing_truncated_tail": truncated_b,
-            "failing_partial_files": 0,
             "healthy_iface": meta_a.get("interface"),
             "healthy_packets": total_a,
             "tmpfs_size": PCAPNG_FAILURE_TMPFS_SIZE,
