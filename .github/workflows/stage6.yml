@@ -411,7 +411,7 @@ jobs:
             stage6-alias.log
 
   stage6-multiport:
-    name: stage6-multiport-blocker (ubuntu-24.04)
+    name: stage6-multiport (ubuntu-24.04)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -427,8 +427,7 @@ jobs:
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
       # A valid `[[capture]]` multi-port TOML must start through the daemon API.
-      # This job is intentionally not weakened or skipped: a failure here is a
-      # product blocker and must stay red until the daemon supports multi-port.
+      # The check is not weakened or skipped: a failure is a product blocker.
       - name: Run multi-port API start check
         run: |
           set -o pipefail
@@ -452,7 +451,7 @@ jobs:
             stage6-multiport.log
 
   stage6-stats-path:
-    name: stage6-stats-path-blocker (ubuntu-24.04)
+    name: stage6-stats-path (ubuntu-24.04)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -468,8 +467,7 @@ jobs:
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
       # The configured stats_path must be the file the daemon actually writes.
-      # This job is intentionally not weakened or skipped: a failure here is a
-      # product blocker and must stay red until stats_path is honoured.
+      # The check is not weakened or skipped: a failure is a product blocker.
       - name: Run custom stats_path check
         run: |
           set -o pipefail
