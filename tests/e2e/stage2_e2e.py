@@ -288,6 +288,12 @@ def scenario_config_compare(context):
                 expected_ring_bytes=stage1.RING_64, expected_snaplen=9000,
             )
             stage1.assert_stats_events(stats, meta, "signal", UDP_COUNT)
+            check(meta.get("files", {}).get("pcapng") == output,
+                  "{} meta files.pcapng is {!r}, expected {!r}".format(
+                      mode, meta.get("files", {}).get("pcapng"), output))
+            check(meta.get("files", {}).get("stats_jsonl") == stats,
+                  "{} meta files.stats_jsonl is {!r}, expected {!r}".format(
+                      mode, meta.get("files", {}).get("stats_jsonl"), stats))
             stage1.assert_file_mode(output, 0o600, "{} pcapng".format(mode))
             stage1.assert_clean_interface(topology, "config-compare-{}".format(mode))
             runs[mode] = {

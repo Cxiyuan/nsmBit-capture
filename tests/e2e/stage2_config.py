@@ -613,6 +613,32 @@ def main():
             stderr_contains=["does not exist"],
         )
 
+        stats_directory = os.path.join(workspace, "stats-is-a-directory")
+        os.makedirs(stats_directory, mode=0o700, exist_ok=True)
+        path = write_config(
+            workspace, "stats-path-directory",
+            config_text(
+                output,
+                extra="stats_path = {}".format(toml_string(stats_directory)),
+            ),
+        )
+        check_config(
+            "stats-path-is-directory", path, 2,
+            stderr_contains=["is a directory"],
+        )
+
+        blocked_output = os.path.join(workspace, "meta-blocked.pcapng")
+        meta_directory = meta_path(blocked_output)
+        os.makedirs(meta_directory, mode=0o700, exist_ok=True)
+        path = write_config(
+            workspace, "meta-path-directory",
+            config_text(blocked_output),
+        )
+        check_config(
+            "meta-path-is-directory", path, 2,
+            stderr_contains=["is a directory"],
+        )
+
         directory_output = os.path.join(workspace, "a-directory")
         os.makedirs(directory_output, mode=0o700, exist_ok=True)
         path = write_config(
