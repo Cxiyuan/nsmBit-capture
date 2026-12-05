@@ -21,6 +21,7 @@
 //! only then re-enables the new rule; any failure restores the previous maps
 //! and rule before returning an error.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -143,7 +144,7 @@ impl Effective {
                 )));
             }
             let mut effective_ports = Vec::with_capacity(ports.len());
-            let mut seen_ifaces = std::collections::HashSet::new();
+            let mut seen_ifaces = HashSet::new();
             for (index, port) in ports.iter().enumerate() {
                 let label = format!("capture port #{} ({})", index + 1, port.iface);
                 crate::net::validate_iface_name(&port.iface)
@@ -187,6 +188,8 @@ impl Effective {
                     stats,
                 });
             }
+
+            validate_multi_session_paths(&effective_ports)?;
 
             let first = effective_ports[0].clone();
             return Ok(Self {
@@ -271,6 +274,60 @@ impl Effective {
             }],
             multi_port: false,
         })
+    }
+}
+
+fn validate_multi_session_paths(ports: &[EffectivePort]) -> Result<(), ProbeError> {
+    let mut ring_total = 0u64;
+    let mut artifacts: HashMap<PathBuf, (String, String)> = HashMap::new();
+    for (index, port) in ports.iter().enumerate() {
+        let label = format!("capture port #{} ({})", index + 1, port.iface);
+        // All ports share one session id, so a fixed placeholder detects every
+        // collision the worker would see with the real id.
+        let mut paths: Vec<(PathBuf, &str)> = vec![
+            (session_output_path(&port.output, "SESSION"), "pcapng"),
+            (session_meta_path(&port.output, "SESSION"), "meta"),
+        ];
+        if port.stats_enabled {
+            paths.push((
+                session_stats_path(port.stats.as_deref(), &port.output, "SESSION"),
+                "stats",
+            ));
+        }
+        for (path, kind) in paths {
+            let key = artifact_key(&path);
+            if let Some((previous, previous_kind)) = artifacts.get(&key) {
+                return Err(usage(format!(
+                    "{label}: {kind} path {} collides with the {previous_kind} path of {previous}; \
+                     each port needs distinct pcapng/meta/stats paths",
+                    path.display()
+                )));
+            }
+            artifacts.insert(key, (label.clone(), kind.to_string()));
+        }
+        ring_total = ring_total.saturating_add(u64::from(port.ring_buffer));
+    }
+    if ring_total > limits::MULTI_RING_BUDGET_BYTES {
+        return Err(usage(format!(
+            "the aggregate ring buffer across {} ports is {} but the multi-port budget is {}; \
+             lower `ring_buffer` per port (64MB/128MB) or use fewer ports",
+            ports.len(),
+            limits::format_bytes(ring_total),
+            limits::format_bytes(limits::MULTI_RING_BUDGET_BYTES)
+        )));
+    }
+    Ok(())
+}
+
+fn artifact_key(path: &Path) -> PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match path.file_name() {
+        Some(name) => canonical_parent.join(name),
+        None => canonical_parent,
     }
 }
 
@@ -545,14 +602,11 @@ fn output_parent(output: &Path) -> &Path {
 
 /// Appends `.<session_id>` before the final extension of `path`.
 fn with_session_suffix(path: &Path, session_id: &str) -> PathBuf {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "capture".to_string());
+    let parent = path_parent(path);
+    let stem = path.file_stem().map_or_else(
+        || "capture".to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
     match path.extension() {
         Some(extension) => parent.join(format!(
             "{stem}.{session_id}.{}",
@@ -562,14 +616,33 @@ fn with_session_suffix(path: &Path, session_id: &str) -> PathBuf {
     }
 }
 
-/// `foo.pcapng` -> `foo.<session_id>.pcapng`.
+fn path_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn session_stem(path: &Path) -> String {
+    path.file_stem().map_or_else(
+        || "capture".to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    )
+}
+
+/// `foo.pcapng` -> `foo.<session_id>.pcapng`; `foo` -> `foo.<session_id>`.
 pub fn session_output_path(output: &Path, session_id: &str) -> PathBuf {
     with_session_suffix(output, session_id)
 }
 
-/// `foo.pcapng` -> `foo.<session_id>.meta.json`.
+/// `foo.pcapng` -> `foo.<session_id>.meta.json`; `foo` -> `foo.<session_id>.meta.json`.
+///
+/// The meta name is derived from the output *stem*, never from the already
+/// suffixed output path, so an extension-less output cannot produce
+/// `foo.meta.json` (which would collide with the next session).
 pub fn session_meta_path(output: &Path, session_id: &str) -> PathBuf {
-    session_output_path(output, session_id).with_extension("meta.json")
+    let stem = session_stem(output);
+    path_parent(output).join(format!("{stem}.{session_id}.meta.json"))
 }
 
 /// Stats filename for a daemon session.
@@ -578,8 +651,8 @@ pub fn session_meta_path(output: &Path, session_id: &str) -> PathBuf {
 /// session suffix inserted before the final extension:
 /// `custom-events.jsonl` -> `custom-events.<id>.jsonl`. The journal is written
 /// directly there (no hard link), so the stats directory may be on another
-/// filesystem. Only when no `stats_path` is configured is the name derived
-/// from the pcapng output (`foo.<id>.stats.jsonl`).
+/// filesystem. Without a configured path the name is derived from the output
+/// stem: `foo.<id>.stats.jsonl`, including for an extension-less `foo`.
 pub fn session_stats_path(
     configured: Option<&Path>,
     output_base: &Path,
@@ -588,8 +661,8 @@ pub fn session_stats_path(
     match configured {
         Some(path) => with_session_suffix(path, session_id),
         None => {
-            let output = session_output_path(output_base, session_id);
-            output.with_extension("stats.jsonl")
+            let stem = session_stem(output_base);
+            path_parent(output_base).join(format!("{stem}.{session_id}.stats.jsonl"))
         }
     }
 }

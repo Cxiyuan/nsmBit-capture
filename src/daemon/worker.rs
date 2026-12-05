@@ -19,6 +19,10 @@ struct ControlClient {
 
 impl ControlClient {
     fn from_stream(stream: UnixStream) -> Result<Self, String> {
+        // A worker that stops reading must not hang the API request thread.
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| format!("cannot set the worker write timeout: {error}"))?;
         let writer = stream
             .try_clone()
             .map_err(|error| format!("cannot clone the worker control socket: {error}"))?;
@@ -46,15 +50,48 @@ impl ControlClient {
         })
     }
 
-    fn rpc(&mut self, request: &Value, timeout: Duration) -> Result<Value, String> {
+    fn rpc(
+        &mut self,
+        request_id: u64,
+        request: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let mut line = serde_json::to_vec(request)
             .map_err(|error| format!("cannot serialise a worker request: {error}"))?;
         line.push(b'\n');
         self.writer
             .write_all(&line)
             .and_then(|()| self.writer.flush())
-            .map_err(|error| format!("cannot write to the worker control channel: {error}"))?;
-        self.read_line(timeout)
+            .map_err(|error| {
+                format!(
+                    "cannot write to the worker control channel within 5s: {error}; the worker \
+                     may not be reading control messages"
+                )
+            })?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "capture worker did not answer request {request_id} within {:?}",
+                    timeout
+                ));
+            }
+            let response = self.read_line(remaining)?;
+            match response.get("request_id").and_then(Value::as_u64) {
+                Some(id) if id == request_id => return Ok(response),
+                Some(stale) => {
+                    // The previous request timed out; its response is no longer
+                    // actionable and must not be mistaken for this one.
+                    eprintln!(
+                        "warning: discarding stale worker control response for request {stale} \
+                         while waiting for {request_id}"
+                    );
+                }
+                None => return Ok(response),
+            }
+        }
     }
 }
 
@@ -63,6 +100,7 @@ pub struct Worker {
     child: Child,
     pub pid: u32,
     control: ControlClient,
+    next_request_id: u64,
 }
 
 impl Worker {
@@ -159,13 +197,18 @@ impl Worker {
             pid: child.id(),
             child,
             control,
+            next_request_id: 1,
         })
     }
 
     pub fn request_stop(&mut self) {
-        let _ = self
-            .control
-            .rpc(&json!({ "op": "stop" }), Duration::from_secs(2));
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let _ = self.control.rpc(
+            request_id,
+            &json!({ "op": "stop", "request_id": request_id }),
+            Duration::from_secs(2),
+        );
         // SIGTERM is the documented cooperative stop signal; the worker's
         // handler finalises files and exits 0. Sending it after the control
         // message is harmless if the worker already started stopping.
@@ -196,8 +239,29 @@ impl Worker {
         }
     }
 
-    pub fn rpc(&mut self, request: &Value, timeout: Duration) -> Result<Value, String> {
-        self.control.rpc(request, timeout)
+    /// Sends a reload with a request id and an absolute deadline.
+    ///
+    /// The worker refuses to apply the configuration after `deadline_ms`, so a
+    /// request the API already gave up on cannot silently change the running
+    /// session later.
+    pub fn rpc_reload(
+        &mut self,
+        config: &str,
+        deadline_ms: u64,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        self.control.rpc(
+            request_id,
+            &json!({
+                "op": "reload",
+                "config": config,
+                "request_id": request_id,
+                "deadline_ms": deadline_ms,
+            }),
+            timeout,
+        )
     }
 }
 

@@ -485,31 +485,35 @@ impl Drop for ActiveGuard {
 /// with a non-zero exit code and `resource_limit` / `disk_full` metadata.
 fn service_multi_control(channel: &mut ControlChannel) -> Result<(), ProbeError> {
     for message in channel.take_messages()? {
-        match message.get("op").and_then(serde_json::Value::as_str) {
+        let mut response = match message.get("op").and_then(serde_json::Value::as_str) {
             Some("stop") => {
-                channel.send(&json!({ "ok": true }))?;
                 request_graceful_stop();
-                break;
+                json!({ "ok": true })
             }
             Some("reload") => {
                 // Per-port hot reload is not implemented; the daemon treats
                 // this as restart_required and keeps the running session.
-                channel.send(&json!({
+                json!({
                     "ok": true,
                     "applied": Vec::<String>::new(),
                     "restart_required": ["multi_port"],
-                }))?;
+                })
             }
-            other => {
-                channel.send(&json!({
-                    "ok": false,
-                    "code": "invalid_config",
-                    "message": format!(
-                        "unsupported multi-port control op {other:?}; supported ops are `reload` \
-                         and `stop`"
-                    ),
-                }))?;
-            }
+            other => json!({
+                "ok": false,
+                "code": "invalid_config",
+                "message": format!(
+                    "unsupported multi-port control op {other:?}; supported ops are `reload` \
+                     and `stop`"
+                ),
+            }),
+        };
+        if let Some(request_id) = message.get("request_id") {
+            response["request_id"] = request_id.clone();
+        }
+        channel.send(&response)?;
+        if message.get("op").and_then(serde_json::Value::as_str) == Some("stop") {
+            break;
         }
     }
     Ok(())

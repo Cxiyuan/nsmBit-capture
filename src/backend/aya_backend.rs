@@ -262,7 +262,32 @@ impl AyaBackend {
         control_fd: Option<RawFd>,
         callback: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<bool, ProbeError> {
-        if self.drain_available(max_records, callback) > 0 {
+        let processed = self.drain_available(max_records, callback);
+
+        // Always service a pending control message after draining, even when
+        // traffic kept the ring non-empty. Otherwise a sustained flood would
+        // starve reload/stop forever because the early return below skipped
+        // the poll.
+        if let Some(fd) = control_fd {
+            let mut control_poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut control_poll, 1, 0) };
+            if rc < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(internal(format!(
+                        "poll() on the control channel failed: {error}"
+                    )));
+                }
+            } else if rc > 0 && control_poll.revents != 0 {
+                return Ok(true);
+            }
+        }
+
+        if processed > 0 {
             // There may be more data immediately; do not block yet.
             return Ok(false);
         }
@@ -393,12 +418,20 @@ impl AyaBackend {
                 continue;
             }
             let key = Key::new(u32::from(*prefix), u32::from(*address).to_be());
-            if trie.get(&key, 0).is_ok() {
-                trie.remove(&key).map_err(|error| {
-                    internal(format!(
-                        "failed to remove {address}/{prefix} from `nets_v4`: {error}"
-                    ))
-                })?;
+            match trie.get(&key, 0) {
+                Ok(_) => {
+                    trie.remove(&key).map_err(|error| {
+                        internal(format!(
+                            "failed to remove {address}/{prefix} from `nets_v4`: {error}"
+                        ))
+                    })?;
+                }
+                Err(MapError::KeyNotFound) => {}
+                Err(error) => {
+                    return Err(internal(format!(
+                        "failed to look up {address}/{prefix} in `nets_v4`: {error}"
+                    )));
+                }
             }
         }
         for (address, prefix) in new {
@@ -434,12 +467,20 @@ impl AyaBackend {
                 continue;
             }
             let key = Key::new(u32::from(*prefix), XdpIpv6Addr(address.octets()));
-            if trie.get(&key, 0).is_ok() {
-                trie.remove(&key).map_err(|error| {
-                    internal(format!(
-                        "failed to remove {address}/{prefix} from `nets_v6`: {error}"
-                    ))
-                })?;
+            match trie.get(&key, 0) {
+                Ok(_) => {
+                    trie.remove(&key).map_err(|error| {
+                        internal(format!(
+                            "failed to remove {address}/{prefix} from `nets_v6`: {error}"
+                        ))
+                    })?;
+                }
+                Err(MapError::KeyNotFound) => {}
+                Err(error) => {
+                    return Err(internal(format!(
+                        "failed to look up {address}/{prefix} in `nets_v6`: {error}"
+                    )));
+                }
             }
         }
         for (address, prefix) in new {

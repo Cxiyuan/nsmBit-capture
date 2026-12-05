@@ -64,11 +64,13 @@ reserve_size = "20GB"
 ring_buffer = "64MB"
 
 # Structured .stats.jsonl event stream for the analysis engine.
-# Set stats = true and give stats_path to enable it; both keys are optional.
-# stats = true requires stats_path, and stats = false must not set stats_path.
-# Under nsm-capd the session file name is derived from `output` and the session
-# id (foo.<session_id>.stats.jsonl); stats_path is only used by the foreground
-# `nsm-cap capture` command.
+# Foreground `nsm-cap capture`: stats = true requires stats_path.
+# nsm-capd: stats = true without stats_path derives
+#   foo.<session_id>.stats.jsonl from `output` (per port for [[capture]]);
+#   an explicit stats_path is written directly with the session suffix
+#   (custom-events.jsonl -> custom-events.<session_id>.jsonl), so it may live
+#   on another filesystem. stats = false or an omitted key writes no stats.
+# stats = false must not set stats_path.
 # --check-config opens an existing stats file without truncating it. If the
 # file belongs to another user (for example root:root 0600 from a sudo
 # capture), run --check-config with the same privileges as capture (sudo);

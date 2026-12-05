@@ -23,11 +23,21 @@ use serde_json::Value;
 
 use crate::error::{internal, io as io_error, ProbeError};
 
-const MAX_BUFFER_BYTES: usize = 1024 * 1024;
+/// Maximum control message size. Kept equal to the HTTP body limit so a
+/// configuration accepted by `PUT /config` can always be sent to the worker.
+const MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct ControlChannel {
     fd: OwnedFd,
     pending: Vec<u8>,
+}
+
+/// Current UNIX epoch time in milliseconds, used for request deadlines.
+pub fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }
 
 impl ControlChannel {

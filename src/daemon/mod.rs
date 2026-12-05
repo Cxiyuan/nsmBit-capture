@@ -466,6 +466,18 @@ impl Daemon {
     pub fn reload_text(&self, text: &str) -> Result<ReloadResult, ApiError> {
         let (_file, _effective) = self.parse_config(text)?;
 
+        let mut worker_guard = self.lock_worker();
+        let Some(running) = worker_guard.as_mut() else {
+            drop(worker_guard);
+            // No worker: the next start reads the file. This also clears a
+            // stale restart_required left by a previous stopped session.
+            self.set_restart_required(Vec::new());
+            return Ok(ReloadResult {
+                applied: Vec::new(),
+                restart_required: Vec::new(),
+            });
+        };
+
         if self
             .lock_state()
             .session
@@ -474,31 +486,27 @@ impl Daemon {
         {
             // Multi-port workers do not support live per-port map reloads in
             // this implementation; report the documented restart requirement
-            // instead of pretending to apply it.
+            // instead of pretending to apply it. Only a *running* worker has
+            // this restriction: after stop the session record stays for status
+            // but reload/validate must be allowed again.
+            drop(worker_guard);
             return Ok(ReloadResult {
                 applied: Vec::new(),
                 restart_required: vec!["multi_port".to_string()],
             });
         }
 
-        let mut worker_guard = self.lock_worker();
-        let Some(running) = worker_guard.as_mut() else {
-            drop(worker_guard);
-            self.set_restart_required(Vec::new());
-            return Ok(ReloadResult {
-                applied: Vec::new(),
-                restart_required: Vec::new(),
-            });
-        };
-
+        // Give the worker a shorter deadline than the RPC timeout: if the API
+        // has already given up, the worker must not apply the change later.
+        // The 5s margin also covers the map update itself, so an update that
+        // starts before the deadline normally finishes before the API timeout.
+        let deadline_ms = crate::stage1::control::unix_millis().saturating_add(10_000);
         let response = running
-            .rpc(
-                &json!({ "op": "reload", "config": text }),
-                Duration::from_secs(15),
-            )
+            .rpc_reload(text, deadline_ms, Duration::from_secs(15))
             .map_err(|error| {
                 ApiError::internal(format!(
-                    "hot reload failed: {error}; the previous configuration is still active"
+                    "hot reload failed: {error}; the previous configuration is still active and \
+                     any late worker response is discarded by request id"
                 ))
             })?;
         drop(worker_guard);

@@ -435,7 +435,7 @@ fn build_config(
         // output when `stats = true` has no `stats_path`. No hard link is used,
         // so stats may live on a different filesystem.
         let named_output = hot::session_output_path(&output, &session_id);
-        let meta_path = SessionInfo::meta_path_for(&named_output);
+        let meta_path = hot::session_meta_path(&output, &session_id);
         let stats_json = if base_stats_enabled {
             Some(hot::session_stats_path(
                 base_stats.as_deref(),
@@ -1447,7 +1447,7 @@ fn service_control(
     for message in channel.take_messages()? {
         match message.get("op").and_then(Value::as_str) {
             Some("stop") => {
-                channel.send(&json!({ "ok": true }))?;
+                control_send(channel, &message, json!({ "ok": true }))?;
                 request_graceful_stop();
                 break;
             }
@@ -1455,17 +1455,41 @@ fn service_control(
                 handle_reload(channel, &message, backend, hot, baseline, veth)?;
             }
             other => {
-                channel.send(&json!({
-                    "ok": false,
-                    "code": "invalid_config",
-                    "message": format!(
-                        "unsupported control op {other:?}; supported ops are `reload` and `stop`"
-                    ),
-                }))?;
+                control_send(
+                    channel,
+                    &message,
+                    json!({
+                        "ok": false,
+                        "code": "invalid_config",
+                        "message": format!(
+                            "unsupported control op {other:?}; supported ops are `reload` and `stop`"
+                        ),
+                    }),
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// Echoes the daemon request id so a timed-out request's late response can be
+/// discarded by the next RPC instead of being mistaken for its answer.
+fn control_send(
+    channel: &mut ControlChannel,
+    request: &Value,
+    mut response: Value,
+) -> Result<(), ProbeError> {
+    if let Some(request_id) = request.get("request_id") {
+        response["request_id"] = request_id.clone();
+    }
+    channel.send(&response)
+}
+
+fn reload_deadline_expired(message: &Value) -> bool {
+    message
+        .get("deadline_ms")
+        .and_then(Value::as_u64)
+        .is_some_and(|deadline| crate::stage1::control::unix_millis() > deadline)
 }
 
 fn handle_reload(
@@ -1476,12 +1500,27 @@ fn handle_reload(
     baseline: Option<&Baseline>,
     veth: Option<&VethHandle>,
 ) -> Result<(), ProbeError> {
+    if reload_deadline_expired(message) {
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "deadline_exceeded",
+                "message": "the API request already timed out; the configuration was not applied",
+            }),
+        );
+    }
     let Some(baseline) = baseline else {
-        return channel.send(&json!({
-            "ok": false,
-            "code": "internal",
-            "message": "this worker was not started by nsm-capd and has no reload baseline",
-        }));
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "internal",
+                "message": "this worker was not started by nsm-capd and has no reload baseline",
+            }),
+        );
     };
 
     let text = match message.get("config").and_then(Value::as_str) {
@@ -1490,22 +1529,30 @@ fn handle_reload(
             Some(path) => match std::fs::read_to_string(path) {
                 Ok(text) => text,
                 Err(error) => {
-                    return channel.send(&json!({
-                        "ok": false,
-                        "code": "invalid_config",
-                        "message": format!(
-                            "cannot read config file {}: {error}",
-                            path.display()
-                        ),
-                    }));
+                    return control_send(
+                        channel,
+                        message,
+                        json!({
+                            "ok": false,
+                            "code": "invalid_config",
+                            "message": format!(
+                                "cannot read config file {}: {error}",
+                                path.display()
+                            ),
+                        }),
+                    );
                 }
             },
             None => {
-                return channel.send(&json!({
-                    "ok": false,
-                    "code": "invalid_config",
-                    "message": "reload needs a config file, but this worker has none",
-                }));
+                return control_send(
+                    channel,
+                    message,
+                    json!({
+                        "ok": false,
+                        "code": "invalid_config",
+                        "message": "reload needs a config file, but this worker has none",
+                    }),
+                );
             }
         },
     };
@@ -1513,21 +1560,29 @@ fn handle_reload(
     let file: FileConfig = match toml::from_str(&text) {
         Ok(file) => file,
         Err(error) => {
-            return channel.send(&json!({
-                "ok": false,
-                "code": "invalid_config",
-                "message": format!("invalid TOML: {error}"),
-            }));
+            return control_send(
+                channel,
+                message,
+                json!({
+                    "ok": false,
+                    "code": "invalid_config",
+                    "message": format!("invalid TOML: {error}"),
+                }),
+            );
         }
     };
     let candidate = match hot::Effective::from_file(&file) {
         Ok(candidate) => candidate,
         Err(error) => {
-            return channel.send(&json!({
-                "ok": false,
-                "code": "invalid_config",
-                "message": error.to_string(),
-            }));
+            return control_send(
+                channel,
+                message,
+                json!({
+                    "ok": false,
+                    "code": "invalid_config",
+                    "message": error.to_string(),
+                }),
+            );
         }
     };
 
@@ -1535,24 +1590,50 @@ fn handle_reload(
     if !restart_required.is_empty() {
         // Keep the old configuration and old XDP maps entirely; the daemon
         // persists the file and reports 422 so a later restart applies it.
-        return channel.send(&json!({
-            "ok": true,
-            "applied": Vec::<String>::new(),
-            "restart_required": restart_required,
-        }));
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": true,
+                "applied": Vec::<String>::new(),
+                "restart_required": restart_required,
+            }),
+        );
+    }
+
+    if reload_deadline_expired(message) {
+        // Parsing/validation may have crossed the deadline; never apply after
+        // the API has already reported a timeout.
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "deadline_exceeded",
+                "message": "the API request already timed out; the configuration was not applied",
+            }),
+        );
     }
 
     match hot.apply(&candidate, backend, veth) {
-        Ok(applied) => channel.send(&json!({
-            "ok": true,
-            "applied": applied,
-            "restart_required": Vec::<String>::new(),
-        })),
-        Err(error) => channel.send(&json!({
-            "ok": false,
-            "code": "internal",
-            "message": error.to_string(),
-        })),
+        Ok(applied) => control_send(
+            channel,
+            message,
+            json!({
+                "ok": true,
+                "applied": applied,
+                "restart_required": Vec::<String>::new(),
+            }),
+        ),
+        Err(error) => control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "internal",
+                "message": error.to_string(),
+            }),
+        ),
     }
 }
 
