@@ -262,9 +262,20 @@ jobs:
       - name: Build nsm-cap and nsm-capd
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
+      # Test-only sustained sender for the continuous-control scenario. It is
+      # never shipped; it keeps the ring buffer busy while reload/stop are
+      # asserted (issue #25).
+      - name: Build test-only raw flooder
+        run: |
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/raw_flood" tests/e2e/raw_flood.c
+
       # Userspace filter/stats interval/duration/max file size/reserve hot
       # update with the same worker and session; an invalid update keeps the old
       # filter working; the same pcapng contains the ordered traffic.
+      # continuous-control repeats reload/stop under a real raw_flood so a
+      # starved control fd fails instead of silently timing out; reload-timeout
+      # proves an expired reload is never applied later and its stale response
+      # is discarded by the next RPC.
       - name: Run userspace hot-reload checks
         run: |
           set -o pipefail
@@ -272,8 +283,11 @@ jobs:
           sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
             --nsm-capd "$PWD/target/debug/nsm-capd" \
             --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --flood "$RUNNER_TEMP/raw_flood" \
             --artifacts "$PWD/artifacts" \
             --scenario hot-userspace \
+            --scenario continuous-control \
+            --scenario reload-timeout \
             --os-label "ubuntu-24.04-hot-userspace" 2>&1 | tee stage6-hot-userspace.log
 
       - name: Upload userspace hot-reload evidence
@@ -345,7 +359,9 @@ jobs:
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
       # Session naming/correlation, old-session finalisation before the new
-      # one, no overwrite/mixing, and exact foreground --output paths.
+      # one, no overwrite/mixing, exact foreground --output paths, and an
+      # extension-less output that still gets unique pcapng/meta/stats names on
+      # every start (issue #26 P2-2).
       - name: Run restart and new-session checks
         run: |
           set -o pipefail
@@ -355,6 +371,7 @@ jobs:
             --nsm-cap "$PWD/target/debug/nsm-cap" \
             --artifacts "$PWD/artifacts" \
             --scenario restart-sessions \
+            --scenario extensionless-output \
             --os-label "ubuntu-24.04-restart" 2>&1 | tee stage6-restart.log
 
       - name: Upload restart evidence
@@ -426,8 +443,11 @@ jobs:
       - name: Build nsm-cap and nsm-capd
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
-      # A valid `[[capture]]` multi-port TOML must start through the daemon API.
-      # The check is not weakened or skipped: a failure is a product blocker.
+      # A valid `[[capture]]` multi-port TOML must start through the daemon API
+      # with independent per-port files/traffic/stats, and duplicate
+      # output/stats paths or an aggregate ring above 192 MB must be a concrete
+      # 400 from the daemon precheck (not a 503). The check is not weakened or
+      # skipped: a failure is a product blocker.
       - name: Run multi-port API start check
         run: |
           set -o pipefail
@@ -467,9 +487,9 @@ jobs:
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
       # Configured stats_path (same fs), configured stats_path on a different
-      # device via tmpfs, and stats=true without stats_path deriving from
-      # output. The checks are not weakened or skipped: a failure is a product
-      # blocker.
+      # device via tmpfs, stats=true without stats_path deriving from output,
+      # and stats=false creating no journal. The checks are not weakened or
+      # skipped: a failure is a product blocker.
       - name: Run stats path checks
         run: |
           set -o pipefail
@@ -481,6 +501,7 @@ jobs:
             --scenario stats-path \
             --scenario stats-path-cross-fs \
             --scenario stats-path-derived \
+            --scenario stats-disabled \
             --os-label "ubuntu-24.04-stats-path" 2>&1 | tee stage6-stats-path.log
 
       - name: Upload stats path evidence

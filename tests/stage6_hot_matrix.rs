@@ -537,3 +537,74 @@ filter = "port=80"
         vec!["iface", "output", "snaplen", "ring_buffer"]
     );
 }
+
+#[test]
+fn stats_and_stats_path_are_restart_classified() {
+    // The stats journal is bound when the worker opens the session: enabling
+    // or disabling it, and changing its path, appears as `stats_path` in
+    // `restart_required` (06 §5, issue #26 P2-6). `stats_interval` stays hot
+    // and is covered by the userspace hot-field test above.
+    let stats_derived = r#"
+iface = "eth0"
+output = "/var/tmp/base.pcapng"
+snaplen = 1500
+duration = 60
+max_file_size = "1GB"
+reserve_size = "0"
+ring_buffer = "64MB"
+stats_interval = 1
+filter = "port=80"
+stats = true
+"#;
+    let stats_configured = r#"
+iface = "eth0"
+output = "/var/tmp/base.pcapng"
+snaplen = 1500
+duration = 60
+max_file_size = "1GB"
+reserve_size = "0"
+ring_buffer = "64MB"
+stats_interval = 1
+filter = "port=80"
+stats = true
+stats_path = "/var/tmp/base.stats.jsonl"
+"#;
+    let stats_explicit_false = r#"
+iface = "eth0"
+output = "/var/tmp/base.pcapng"
+snaplen = 1500
+duration = 60
+max_file_size = "1GB"
+reserve_size = "0"
+ring_buffer = "64MB"
+stats_interval = 1
+filter = "port=80"
+stats = false
+"#;
+
+    assert_eq!(
+        restart_fields(USERS_FILTER_BASE, stats_derived),
+        vec!["stats_path"],
+        "enabling the derived stats journal requires a restart"
+    );
+    assert_eq!(
+        restart_fields(stats_derived, stats_configured),
+        vec!["stats_path"],
+        "moving the stats journal from derived to configured requires a restart"
+    );
+    assert_eq!(
+        restart_fields(stats_configured, stats_derived),
+        vec!["stats_path"],
+        "moving the stats journal back to derived requires a restart"
+    );
+    assert_eq!(
+        restart_fields(stats_derived, USERS_FILTER_BASE),
+        vec!["stats_path"],
+        "disabling the stats journal requires a restart"
+    );
+    assert_eq!(
+        restart_fields(USERS_FILTER_BASE, stats_explicit_false),
+        Vec::<&str>::new(),
+        "spelling out stats = false when stats is already off is not a restart"
+    );
+}

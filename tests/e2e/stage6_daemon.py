@@ -25,6 +25,13 @@ Scenarios:
                       max_file_size and reserve_size hot-applied with the same
                       worker/session and capture uninterrupted; an invalid hot
                       update keeps the old filter working.
+  continuous-control  PUT reload/stop under a sustained raw_flood; both return
+                      within the deadline and the archived markers prove the
+                      old/new filters are actually in effect.
+  reload-timeout      a SIGSTOP-delayed worker makes a reload miss the daemon
+                      deadline; the API returns 500, the worker never applies
+                      the expired config, and the next RPC discards the stale
+                      response instead of reporting it.
   hot-veth            `[veth.symmetric]` nets/ports/protos, non_ip,
                       parse_failure and archive_filter hot-applied on live XDP
                       maps while capture continues; a rejected update keeps the
@@ -36,13 +43,19 @@ Scenarios:
                       finalised before the new one, no overwrite or mixing;
                       foreground `nsm-cap capture` and `nsmbit capture` keep the
                       exact --output path.
+  extensionless-output an `output` without an extension still gets a unique
+                      `foo.<id>` / `foo.<id>.meta.json` / `foo.<id>.stats.jsonl`
+                      set on every start; a second start is accepted and the
+                      finished session is not overwritten.
   compat-alias        `nsm-cap`, `nsmbit` (deprecated alias) and
-                      `nsmbit-probe` smoke; `nsmbit capture` still writes the
-                      exact output path.
+                      `nsmbit-probe` smoke; each `--version` reports its own
+                      display name; `nsmbit capture` still writes the exact
+                      output path.
   multiport           valid `[[capture]]` multi-port TOML through
-                      `POST /capture/start`. Expected to pass; a 400 here is a
-                      product blocker, reported by the failing job, never
-                      skipped.
+                      `POST /capture/start`, independent per-port
+                      pcapng/meta/stats and per-port traffic, duplicate
+                      output/stats and >192 MB aggregate ring rejected with a
+                      concrete 400, and a valid config still starts afterwards.
   stats-path          configured `stats_path` is written directly with the
                       session suffix (`custom-events.<id>.jsonl`); the session
                       status, `.meta.json` and stats event session ids agree.
@@ -53,6 +66,8 @@ Scenarios:
                       `foo.<id>.stats.jsonl` from the output (T-6-1). If the
                       product rejects this, it is a blocker and the job stays
                       red, never skipped.
+  stats-disabled      `stats = false` archives packets but creates no stats
+                      journal and records `stats_jsonl: null` in the meta.
 
 There is no skip path and no `continue-on-error`: a scenario that cannot run
 fails its job and leaves logs/JSON/evidence in the artifact directory.
@@ -71,6 +86,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -117,6 +133,10 @@ class Context:
         self.nsmbit_probe = (
             os.path.abspath(args.nsmbit_probe) if args.nsmbit_probe else None
         )
+        # Test-only sustained sender (tests/e2e/raw_flood.c). Required by the
+        # continuous-control scenario; that scenario fails loudly instead of
+        # pretending to have exercised sustained traffic when it is absent.
+        self.flood = os.path.abspath(args.flood) if args.flood else None
         self.artifacts = os.path.abspath(args.artifacts)
         self.os_label = args.os_label
         self.suffix = "{:04x}".format(os.getpid() & 0xFFFF)
@@ -179,6 +199,7 @@ def base_config(
     filter_expression=None,
     stats_path=None,
     stats_without_path=False,
+    stats_disabled=False,
     snaplen=1500,
     duration=3600,
     stats_interval=1,
@@ -202,7 +223,27 @@ def base_config(
         lines.append("stats_path = {}".format(toml_value(stats_path)))
     elif stats_without_path:
         lines.append("stats = true")
+    elif stats_disabled:
+        lines.append("stats = false")
     return "\n".join(lines) + "\n"
+
+
+def session_output_path(configured, session_id):
+    """Configured output with `.<session_id>` inserted before its extension.
+
+    An extension-less `foo` becomes `foo.<id>` (the meta/stats names still
+    carry their own extensions).
+    """
+    directory, name = os.path.split(configured)
+    stem, extension = os.path.splitext(name)
+    return os.path.join(directory, "{}.{}{}".format(stem, session_id, extension))
+
+
+def session_meta_path(output, session_id):
+    """`foo.pcapng`/`foo` -> `foo.<id>.meta.json` next to the configured output."""
+    directory, name = os.path.split(output)
+    stem, _extension = os.path.splitext(name)
+    return os.path.join(directory, "{}.{}.meta.json".format(stem, session_id))
 
 
 def session_suffixed_path(configured, session_id):
@@ -266,24 +307,38 @@ def veth_config(
     return "\n".join(lines) + "\n"
 
 
-def multiport_config(ports):
+def multiport_config(ports, *, ring_buffer=None):
+    """Multi-port TOML for `[[capture]]`.
+
+    Each `ports` entry is a dict with `iface`, `output` and optional `filter`,
+    `stats`, `stats_path`, `ring_buffer`. Shared settings stay at the top
+    level, exactly as the product documents them.
+    """
     lines = [
-        "snaplen = 1500",
         "duration = 3600",
         'max_file_size = "10GB"',
         'reserve_size = "0"',
-        'ring_buffer = "64MB"',
         "stats_interval = 1",
     ]
-    for iface, output in ports:
+    if ring_buffer is not None:
+        lines.append("ring_buffer = {}".format(toml_value(ring_buffer)))
+    for port in ports:
         lines.extend(
             [
                 "",
                 "[[capture]]",
-                "iface = {}".format(toml_value(iface)),
-                "output = {}".format(toml_value(output)),
+                "iface = {}".format(toml_value(port["iface"])),
+                "output = {}".format(toml_value(port["output"])),
             ]
         )
+        if port.get("filter") is not None:
+            lines.append("filter = {}".format(toml_value(port["filter"])))
+        if port.get("stats") is not None:
+            lines.append("stats = {}".format(toml_value(bool(port["stats"]))))
+        if port.get("stats_path") is not None:
+            lines.append("stats_path = {}".format(toml_value(port["stats_path"])))
+        if port.get("ring_buffer") is not None:
+            lines.append("ring_buffer = {}".format(toml_value(port["ring_buffer"])))
     return "\n".join(lines) + "\n"
 
 
@@ -580,6 +635,97 @@ def parse_frames_file(path):
     return frames
 
 
+def send_marker_burst(topology, context, tag, port, count=4, interval=0.05):
+    """Send a few identifiable UDP frames through the veth pair.
+
+    Sending several spread-out frames instead of one keeps the assertion
+    robust when a sustained flood is running: the markers are what proves the
+    userspace filter in effect before/after a reload, and a single frame could
+    be lost to a transient ring drop. The frame content is deterministic and
+    the archived ports are asserted exactly, so retries cannot mask a wrong
+    filter.
+    """
+    for index in range(count):
+        send_frame(
+            topology,
+            context.scratch_path("{}-{}-{}.frame".format(tag, port, index)),
+            udp_frame(55000 + index, port, [10, 10, 1, 2], [10, 10, 1, 3]),
+        )
+        time.sleep(interval)
+
+
+class Flooder:
+    """Sustained test-only non-IP frame flooder (tests/e2e/raw_flood.c).
+
+    `raw_flood` uses ethertype 0x88B5 so the userspace filter rejects every
+    flood frame: the ring buffer stays busy and no archive file grows, while
+    the identifiable UDP markers remain the only archived frames.
+    """
+
+    def __init__(self, context, topology, tag, *, seconds=60, frame_len=128, rate_pps=50000):
+        self.context = context
+        self.topology = topology
+        self.seconds = seconds
+        self.frame_len = frame_len
+        self.rate_pps = rate_pps
+        self.log_path = context.art("{}.flood.log".format(tag))
+        self.handle = None
+        self.process = None
+
+    def start(self):
+        check(
+            self.context.flood is not None,
+            "continuous-control requires --flood /path/to/raw_flood; the scenario "
+            "must not pretend to have exercised sustained traffic",
+        )
+        check(
+            os.path.isfile(self.context.flood)
+            and os.access(self.context.flood, os.X_OK),
+            "raw_flood is missing or not executable: {}".format(
+                self.context.flood
+            ),
+        )
+        command = [
+            "ip",
+            "netns",
+            "exec",
+            self.topology.ns,
+            self.context.flood,
+            self.topology.ns_if,
+            NS_MAC,
+            HOST_MAC,
+            str(self.frame_len),
+            str(self.seconds),
+            str(self.rate_pps),
+        ]
+        print("+ {}".format(" ".join(command)), flush=True)
+        self.handle = open_private_log(self.log_path)
+        self.process = subprocess.Popen(
+            command,
+            stdout=self.handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    def alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
+            except OSError:
+                self.process.terminate()
+        if self.process is not None:
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        if self.handle is not None and not self.handle.closed:
+            self.handle.close()
+
+
 # ---------------------------------------------------------------------------
 # Engine veth fixture for the XDP hot-reload scenario
 # ---------------------------------------------------------------------------
@@ -588,9 +734,11 @@ def parse_frames_file(path):
 class SimpleVeth:
     """One veth pair with the peer in a namespace, without IP addresses.
 
-    Used by the multi-port blocker scenario: two interfaces must exist for the
-    daemon to bind, but no traffic is needed and duplicate host IPs would make
-    the fixture fail before the product is exercised.
+    Used by the multi-port scenario: both interfaces must exist for the
+    daemon to bind, and per-port traffic is injected as raw frames, but
+    duplicate host IPs would make the fixture fail before the product is
+    exercised. The MACs match the frames built by `udp_frame` so each port
+    archives only its own traffic.
     """
 
     def __init__(self, context, index, iface, mtu=9000):
@@ -621,6 +769,12 @@ class SimpleVeth:
             ]
         )
         run(["ip", "link", "set", self.peer_if, "netns", self.ns])
+        run(["ip", "link", "set", "dev", self.host_if, "address", HOST_MAC])
+        run(
+            self._ns(
+                "ip", "link", "set", "dev", self.peer_if, "address", NS_MAC
+            )
+        )
         run(["ip", "link", "set", "dev", self.host_if, "mtu", str(self.mtu)])
         run(self._ns("ip", "link", "set", "dev", self.peer_if, "mtu", str(self.mtu)))
         for key in (
@@ -1551,6 +1705,359 @@ def scenario_hot_userspace(context):
         topology.destroy()
 
 
+def scenario_continuous_control(context):
+    """Reload and stop must be serviced while a flood keeps the ring busy.
+
+    Issue #25: the old control loop returned as soon as one drain batch
+    processed records, so under sustained traffic the control fd was never
+    polled and reload/stop timed out. Here `raw_flood` runs for the whole
+    interaction and is asserted alive before/after every control operation.
+    Identifiable UDP markers archived before and after the reload prove the
+    new filter is actually in effect in the pcapng, not just reported.
+    """
+    check(
+        context.flood is not None,
+        "continuous-control requires --flood /path/to/raw_flood; sustained "
+        "traffic must be real, never skipped",
+    )
+    topology = VethTopology(context, "cc1", mtu=9000)
+    topology.create()
+    config = context.scratch_path("continuous-control.toml")
+    output = context.scratch_path("continuous-control.pcapng")
+    stats_path = context.scratch_path("continuous-control.custom.stats.jsonl")
+
+    def text(filter_expression):
+        return base_config(
+            topology.host_if,
+            output,
+            filter_expression=filter_expression,
+            stats_path=stats_path,
+        )
+
+    write_private_text(config, text("port=40000"))
+    daemon = Daemon(context, "continuous-control", config)
+    flood = Flooder(
+        context,
+        topology,
+        "continuous-control",
+        seconds=60,
+        frame_len=128,
+        rate_pps=50000,
+    )
+    daemon.start()
+    try:
+        daemon.wait_ready()
+        started = start_capture(daemon.socket_path)
+        worker_pid = started["worker_pid"]
+        session_id = started["session_id"]
+        session_stats = session_paths(started)["stats"]
+        wait_worker_stable(daemon.socket_path, worker_pid)
+
+        flood.start()
+        # The flood frames are non-IP and rejected by the userspace filter;
+        # `packets` therefore counts only the archived markers, while the ring
+        # and control loop stay under sustained load.
+        send_marker_burst(topology, context, "cc-before", 40000)
+        wait_packet_count(session_stats, 1, timeout=10)
+        check(
+            flood.alive(),
+            "raw_flood stopped before the reload; traffic was not sustained",
+        )
+        before_packets = last_stats_event(session_stats)["stats"]["packets"]
+
+        reload_started = time.monotonic()
+        status_code, headers, payload, raw = put_config(
+            daemon.socket_path, text("port=40001")
+        )
+        reload_elapsed = time.monotonic() - reload_started
+        check(
+            status_code == 200,
+            "PUT under sustained traffic returned HTTP {} after {:.2f}s: {}".format(
+                status_code, reload_elapsed, raw[:800]
+            ),
+        )
+        check(
+            "filter" in payload["applied"],
+            "the new filter was not reported as applied under sustained traffic: {}".format(
+                payload
+            ),
+        )
+        check(
+            reload_elapsed < 10.0,
+            "reload under sustained traffic took {:.2f}s; the 10s API deadline "
+            "means the control plane was starved".format(reload_elapsed),
+        )
+        check(flood.alive(), "raw_flood stopped during the reload")
+        after_reload = status(daemon.socket_path)
+        check(
+            after_reload["worker_pid"] == worker_pid,
+            "reload under load restarted the worker",
+        )
+        check(
+            after_reload["session_id"] == session_id,
+            "reload under load changed the session",
+        )
+
+        # Markers for the new port must be archived; markers for the old port
+        # must be rejected by the newly applied userspace filter.
+        send_marker_burst(topology, context, "cc-after-new", 40001)
+        send_marker_burst(topology, context, "cc-after-old", 40000)
+        wait_packet_count(session_stats, before_packets + 1, timeout=10)
+        check(
+            flood.alive(),
+            "raw_flood stopped before the rejected-update check",
+        )
+
+        # A rejected hot update still has to be rejected under load, and it
+        # must not wedge the control plane.
+        status_code, headers, payload, raw = put_config(
+            daemon.socket_path, text("proto=sctp")
+        )
+        check_error_response(status_code, payload, 400, "invalid_config")
+        check(
+            status(daemon.socket_path)["state"] == "running",
+            "invalid update stopped capture under sustained traffic",
+        )
+        check(flood.alive(), "raw_flood stopped before stop")
+
+        stop_started = time.monotonic()
+        stopped = stop_capture(daemon.socket_path)
+        stop_elapsed = time.monotonic() - stop_started
+        check(
+            stop_elapsed < 10.0,
+            "stop under sustained traffic took {:.2f}s; the control plane was "
+            "starved".format(stop_elapsed),
+        )
+        check(
+            flood.alive(),
+            "raw_flood stopped before the stop assertion; traffic was not sustained",
+        )
+        flood.stop()
+
+        assert_finished_session(
+            stopped["session"]["meta"], stopped["session"]["stats"]
+        )
+        info, ports = pcap_ports(stopped["session"]["output"])
+        first_new = next(
+            (index for index, port in enumerate(ports) if port == 40001), None
+        )
+        check(
+            first_new is not None and first_new > 0,
+            "no archived 40001 marker after the reload: {}".format(ports),
+        )
+        check(
+            all(port == 40000 for port in ports[:first_new]),
+            "pre-reload markers are not all port 40000: {}".format(ports),
+        )
+        check(
+            all(port == 40001 for port in ports[first_new:]),
+            "a 40000 marker was archived after the reload: {}".format(ports),
+        )
+        check(
+            len(ports) == len(info["packets"]),
+            "parsed packet count does not match the pcapng packet list",
+        )
+        return {
+            "worker": worker_pid,
+            "session": session_id,
+            "reload_seconds": round(reload_elapsed, 3),
+            "stop_seconds": round(stop_elapsed, 3),
+            "archived_ports": ports,
+        }
+    finally:
+        flood.stop()
+        daemon.stop()
+        topology.destroy()
+
+
+def scenario_reload_timeout(context):
+    """A reload that times out must never apply later or poison the next RPC.
+
+    The daemon gives the worker a 10s absolute deadline and waits up to 15s
+    for the answer. Pausing the worker with SIGSTOP is a deterministic,
+    test-only delay: the request times out, and when the worker resumes it
+    must refuse the expired request instead of applying it. Its late response
+    stays queued, so the next RPC must discard it by request id rather than
+    report a stale failure. SIGSTOP is only a controllable latency injection;
+    it does not fake capture behaviour.
+    """
+    topology = VethTopology(context, "rt1", mtu=9000)
+    topology.create()
+    config = context.scratch_path("reload-timeout.toml")
+    output = context.scratch_path("reload-timeout.pcapng")
+    stats_path = context.scratch_path("reload-timeout.custom.stats.jsonl")
+
+    def text(filter_expression):
+        return base_config(
+            topology.host_if,
+            output,
+            filter_expression=filter_expression,
+            stats_path=stats_path,
+        )
+
+    initial_text = text("port=40000")
+    write_private_text(config, initial_text)
+    daemon = Daemon(context, "reload-timeout", config)
+    daemon.start()
+    try:
+        daemon.wait_ready()
+        started = start_capture(daemon.socket_path)
+        worker_pid = started["worker_pid"]
+        session_stats = started["session"]["stats"]
+        wait_worker_stable(daemon.socket_path, worker_pid)
+
+        send_marker_burst(topology, context, "rt-before", 40000, count=2)
+        wait_packet_count(session_stats, 2, timeout=10)
+        baseline_elapsed = last_stats_event(session_stats)["elapsed_seconds"]
+
+        os.kill(worker_pid, signal.SIGSTOP)
+        paused = True
+        outcome = {}
+        thread = None
+
+        def attempt_reload():
+            begin = time.monotonic()
+            try:
+                outcome["response"] = put_config(
+                    daemon.socket_path, text("port=40001")
+                )
+            except Exception as error:  # noqa: BLE001 - recorded and asserted
+                outcome["error"] = error
+            outcome["elapsed"] = time.monotonic() - begin
+
+        try:
+            thread = threading.Thread(target=attempt_reload)
+            thread.start()
+            # Longer than the daemon's 15s RPC timeout, so the API gives up
+            # while the worker still has the request queued.
+            time.sleep(16.0)
+        finally:
+            if paused:
+                os.kill(worker_pid, signal.SIGCONT)
+                paused = False
+            if thread is not None:
+                thread.join(30)
+
+        check(
+            thread is not None and not thread.is_alive(),
+            "the timed-out API request thread did not finish",
+        )
+        check("error" not in outcome, "the timed-out request raised: {}".format(outcome.get("error")))
+        status_code, headers, payload, raw = outcome["response"]
+        check(
+            status_code == 500,
+            "a reload that misses the worker deadline must return HTTP 500, got {}: {}".format(
+                status_code, raw[:800]
+            ),
+        )
+        check(
+            payload["error"]["code"] == "internal",
+            "timed-out reload error code is {!r}, expected internal: {}".format(
+                payload["error"]["code"], payload
+            ),
+        )
+        message = payload["error"]["message"]
+        check(
+            "did not answer" in message
+            or "timed out" in message
+            or "deadline" in message,
+            "timeout error does not explain the missed deadline: {}".format(message),
+        )
+        check(
+            outcome["elapsed"] >= 14.0,
+            "the request returned after {:.2f}s, before the 15s RPC timeout; the "
+            "worker-delay path was not exercised".format(outcome["elapsed"]),
+        )
+        check(
+            read_text(config) == initial_text,
+            "the timed-out PUT changed the configuration file",
+        )
+        running = status(daemon.socket_path)
+        check(running["state"] == "running", "timed-out reload stopped capture")
+        check(
+            running["worker_pid"] == worker_pid,
+            "timed-out reload replaced the worker",
+        )
+
+        # When the worker resumes it must reject the expired request. First
+        # send only the *new* filter's port: if the expired config had been
+        # applied, those frames would be archived and the packet count would
+        # grow. Then send the old port to prove the old filter still works.
+        send_marker_burst(topology, context, "rt-new-only", 40001, count=2)
+        observed = wait_newer_stats_event(session_stats, baseline_elapsed, timeout=10)
+        check(
+            observed["stats"]["packets"] == 2,
+            "the timed-out reload applied later: 40001 markers were archived "
+            "while the old filter should still be active: {}".format(observed),
+        )
+        # A second round after another stats interval makes the "not applied"
+        # assertion durable instead of sampling a single instant.
+        send_marker_burst(topology, context, "rt-new-only-2", 40001, count=2)
+        observed = wait_newer_stats_event(
+            session_stats, observed["elapsed_seconds"], timeout=10
+        )
+        check(
+            observed["stats"]["packets"] == 2,
+            "the timed-out reload applied later than one stats interval: {}".format(
+                observed
+            ),
+        )
+        send_marker_burst(topology, context, "rt-old", 40000, count=2)
+        wait_packet_count(session_stats, 4, timeout=10)
+        check(
+            last_stats_event(session_stats)["stats"]["packets"] == 4,
+            "the old filter stopped archiving after the timed-out reload: {}".format(
+                last_stats_event(session_stats)
+            ),
+        )
+
+        # The next RPC must discard the worker's late deadline_exceeded
+        # response, then apply this request normally.
+        status_code, headers, payload, raw = put_config(
+            daemon.socket_path, text("port=40001")
+        )
+        check(
+            status_code == 200,
+            "the RPC after a timeout returned HTTP {} (stale response was not "
+            "discarded?): {}".format(status_code, raw[:800]),
+        )
+        check(
+            "filter" in payload["applied"],
+            "the RPC after a timeout did not apply the filter: {}".format(payload),
+        )
+        check(
+            "discarding stale worker control response" in daemon.log(),
+            "the daemon never reported discarding the stale worker response:\n{}".format(
+                daemon.log()
+            ),
+        )
+
+        send_marker_burst(topology, context, "rt-after-old", 40000, count=2)
+        send_marker_burst(topology, context, "rt-after-new", 40001, count=2)
+        wait_packet_count(session_stats, 6, timeout=10)
+        stopped = stop_capture(daemon.socket_path)
+        assert_finished_session(
+            stopped["session"]["meta"], stopped["session"]["stats"]
+        )
+        info, ports = pcap_ports(stopped["session"]["output"])
+        check(
+            ports == [40000, 40000, 40000, 40000, 40001, 40001],
+            "the timed-out reload leaked into the archive: {}".format(ports),
+        )
+        check(
+            len(ports) == len(info["packets"]),
+            "parsed packet count does not match the pcapng packet list",
+        )
+        return {
+            "worker": worker_pid,
+            "timeout_seconds": round(outcome["elapsed"], 3),
+            "archived_ports": ports,
+        }
+    finally:
+        daemon.stop()
+        topology.destroy()
+
+
 def scenario_hot_veth(context):
     mirror = VethTopology(context, "v1", mtu=9000)
     mirror.create()
@@ -1925,6 +2432,145 @@ def scenario_restart_sessions(context):
         topology.destroy()
 
 
+def scenario_extensionless_output(context):
+    """An output without an extension still gets one unique file set per start.
+
+    Issue #26 (P2-2): naming used the output extension to insert the session
+    id, so `output = ".../foo"` reused `foo`/`foo.meta.json` and a second
+    start collided (409) or overwrote the first session. This validates the
+    actual pcapng, meta and stats names for two consecutive starts.
+    """
+    topology = VethTopology(context, "x1", mtu=9000)
+    topology.create()
+    config = context.scratch_path("extensionless.toml")
+    output = context.scratch_path("extensionless-output")
+    write_private_text(
+        config,
+        base_config(
+            topology.host_if,
+            output,
+            filter_expression="port=40000",
+            stats_without_path=True,
+        ),
+    )
+    daemon = Daemon(context, "extensionless", config)
+    daemon.start()
+    try:
+        daemon.wait_ready()
+
+        first = start_capture(daemon.socket_path)
+        first_session = session_paths(first)
+        first_id = first_session["session_id"]
+        wait_worker_stable(daemon.socket_path, first["worker_pid"])
+        check(
+            first_session["output"] == session_output_path(output, first_id),
+            "extension-less output name is {!r}, expected {!r}".format(
+                first_session["output"], session_output_path(output, first_id)
+            ),
+        )
+        check(
+            first_session["meta"] == session_meta_path(output, first_id),
+            "extension-less meta name is {!r}, expected {!r}".format(
+                first_session["meta"], session_meta_path(output, first_id)
+            ),
+        )
+        expected_first_stats = derived_stats_path(output, first_id)
+        check(
+            first_session["stats"] == expected_first_stats,
+            "extension-less stats name is {!r}, expected {!r}".format(
+                first_session["stats"], expected_first_stats
+            ),
+        )
+        send_marker_burst(topology, context, "x-first", 40000, count=2)
+        wait_packet_count(first_session["stats"], 2, timeout=10)
+        stopped_first = stop_capture(daemon.socket_path)
+        assert_finished_session(
+            stopped_first["session"]["meta"], stopped_first["session"]["stats"]
+        )
+        first_hashes = {
+            "pcapng": sha256_file(first_session["output"]),
+            "meta": sha256_file(first_session["meta"]),
+            "stats": sha256_file(first_session["stats"]),
+        }
+
+        # A second start must be accepted (not 409) and must not reuse or
+        # overwrite any file of the finished session.
+        second = start_capture(daemon.socket_path)
+        second_session = session_paths(second)
+        second_id = second_session["session_id"]
+        check(second_id != first_id, "the second start reused the session id")
+        wait_worker_stable(daemon.socket_path, second["worker_pid"])
+        for key in ("output", "meta", "stats"):
+            check(
+                second_session[key] != first_session[key],
+                "the second start reused the first session's {} path: {}".format(
+                    key, second_session[key]
+                ),
+            )
+        check(
+            second_session["output"] == session_output_path(output, second_id),
+            "second extension-less output name is wrong: {}".format(second_session),
+        )
+        check(
+            second_session["meta"] == session_meta_path(output, second_id),
+            "second extension-less meta name is wrong: {}".format(second_session),
+        )
+        expected_second_stats = derived_stats_path(output, second_id)
+        check(
+            second_session["stats"] == expected_second_stats,
+            "second extension-less stats name is wrong: {}".format(second_session),
+        )
+
+        send_marker_burst(topology, context, "x-second", 40000, count=2)
+        wait_packet_count(second_session["stats"], 2, timeout=10)
+        stopped_second = stop_capture(daemon.socket_path)
+        assert_finished_session(
+            stopped_second["session"]["meta"], stopped_second["session"]["stats"]
+        )
+
+        check(
+            sha256_file(first_session["output"]) == first_hashes["pcapng"],
+            "the second start overwrote the first pcapng",
+        )
+        check(
+            sha256_file(first_session["meta"]) == first_hashes["meta"],
+            "the second start overwrote the first meta",
+        )
+        check(
+            sha256_file(first_session["stats"]) == first_hashes["stats"],
+            "the second start overwrote the first stats",
+        )
+        for bare in (
+            output,
+            output + ".meta.json",
+            output + ".stats.jsonl",
+        ):
+            check(
+                not os.path.exists(bare),
+                "the daemon created the un-suffixed path {}; sessions must not mix".format(
+                    bare
+                ),
+            )
+        first_info, first_ports = pcap_ports(first_session["output"])
+        second_info, second_ports = pcap_ports(second_session["output"])
+        check(
+            first_ports == [40000, 40000] and len(first_info["packets"]) == 2,
+            "first extension-less session content is wrong: {}".format(first_ports),
+        )
+        check(
+            second_ports == [40000, 40000] and len(second_info["packets"]) == 2,
+            "second extension-less session content is wrong: {}".format(second_ports),
+        )
+        return {
+            "first_session": first_id,
+            "second_session": second_id,
+            "output_base": output,
+        }
+    finally:
+        daemon.stop()
+        topology.destroy()
+
+
 def scenario_compat_alias(context):
     if context.nsmbit is None or context.nsmbit_probe is None:
         raise Failure("compat-alias needs --nsmbit and --nsmbit-probe")
@@ -1937,9 +2583,19 @@ def scenario_compat_alias(context):
             ("nsmbit-probe", context.nsmbit_probe),
         ):
             result = run([binary, "--version"])
+            output = result.stdout.strip()
             check(
-                result.stdout.strip() != "",
+                output != "",
                 "{} --version produced no output".format(label),
+            )
+            # The exposed name follows argv[0]: `nsm-cap` is the current
+            # component, `nsmbit` the deprecated wrapper and `nsmbit-probe`
+            # the stage-0 probe. Mixing these up would break D-045 tooling.
+            check(
+                output.startswith(label + " "),
+                "{} --version must report the display name {!r}, got {!r}".format(
+                    label, label, output
+                ),
             )
         for label, binary in (
             ("nsm-cap", context.nsm_cap),
@@ -1976,6 +2632,15 @@ def scenario_compat_alias(context):
 
 
 def scenario_multiport(context):
+    """Multi-port API start, per-port files/traffic/stats and daemon prechecks.
+
+    Covers issue #26 P2-3/P2-4/P2-6: stop after a multi-port session is not a
+    422, every port gets independent pcapng/meta/stats files (stats derived
+    from each output when `stats = true` has no `stats_path`), the daemon
+    rejects duplicate output/stats paths and an aggregate ring above 192 MB
+    with a concrete 400 (never a 503), and a valid config still starts
+    afterwards.
+    """
     first = SimpleVeth(context, 0, "nsmbit-mp0")
     second = SimpleVeth(context, 1, "nsmbit-mp1")
     first.create()
@@ -1983,10 +2648,23 @@ def scenario_multiport(context):
     config = context.scratch_path("multiport.toml")
     output0 = context.scratch_path("multiport0.pcapng")
     output1 = context.scratch_path("multiport1.pcapng")
-    write_private_text(
-        config,
-        multiport_config([(first.host_if, output0), (second.host_if, output1)]),
+    valid_text = multiport_config(
+        [
+            {
+                "iface": first.host_if,
+                "output": output0,
+                "filter": "port=41000",
+                "stats": True,
+            },
+            {
+                "iface": second.host_if,
+                "output": output1,
+                "filter": "port=42000",
+                "stats": True,
+            },
+        ]
     )
+    write_private_text(config, valid_text)
     daemon = Daemon(context, "multiport", config)
     daemon.start()
     try:
@@ -1999,9 +2677,188 @@ def scenario_multiport(context):
             ),
         )
         check(payload["state"] == "running", "multi-port start did not reach running: {}".format(payload))
+        session = session_paths(payload)
+        session_id = session["session_id"]
+        check(session["multi_port"] is True, "multi-port session is not flagged multi_port")
+        ports = session["ports"]
+        check(len(ports) == 2, "multi-port session lists {} ports".format(len(ports)))
         wait_worker_stable(daemon.socket_path, payload["worker_pid"])
+
+        expected = [
+            (first.host_if, output0),
+            (second.host_if, output1),
+        ]
+        for index, (port, (iface, output_base)) in enumerate(zip(ports, expected)):
+            check(
+                port["iface"] == iface,
+                "port #{} interface is {!r}, expected {!r}".format(
+                    index + 1, port["iface"], iface
+                ),
+            )
+            check(
+                port["session_id"] == session_id,
+                "port #{} session id differs from the shared session".format(index + 1),
+            )
+            check(
+                port["output"] == session_output_path(output_base, session_id),
+                "port #{} output is {!r}".format(index + 1, port["output"]),
+            )
+            check(
+                port["meta"] == session_meta_path(output_base, session_id),
+                "port #{} meta is {!r}".format(index + 1, port["meta"]),
+            )
+            check(
+                port["stats"] == derived_stats_path(output_base, session_id),
+                "port #{} derived stats path is {!r}, expected {!r}".format(
+                    index + 1, port["stats"], derived_stats_path(output_base, session_id)
+                ),
+            )
+        check(
+            len({port["output"] for port in ports}) == 2,
+            "multi-port pcapng paths are not independent",
+        )
+        check(
+            len({port["stats"] for port in ports}) == 2,
+            "multi-port stats paths are not independent",
+        )
+
+        # Each port archives only its own matching traffic; the non-matching
+        # frame on every port is rejected by that port's filter.
+        send_frame(
+            first,
+            context.scratch_path("mp0-match.frame"),
+            udp_frame(51000, 41000, [10, 10, 1, 2], [10, 10, 1, 3]),
+        )
+        send_frame(
+            first,
+            context.scratch_path("mp0-other.frame"),
+            udp_frame(51001, 41999, [10, 10, 1, 2], [10, 10, 1, 3]),
+        )
+        send_frame(
+            second,
+            context.scratch_path("mp1-match.frame"),
+            udp_frame(52000, 42000, [10, 20, 1, 2], [10, 20, 1, 3]),
+        )
+        send_frame(
+            second,
+            context.scratch_path("mp1-other.frame"),
+            udp_frame(52001, 42999, [10, 20, 1, 2], [10, 20, 1, 3]),
+        )
+        for index, port in enumerate(ports):
+            wait_packet_count(port["stats"], 1, timeout=10)
+
+        # Stop after a multi-port session is a normal lifecycle operation
+        # (issue #26 P2-3), not a multi_port 422.
+        stopped = stop_capture(daemon.socket_path)
+        check(stopped["state"] == "idle", "multi-port stop did not reach idle")
+        finished = []
+        for index, port in enumerate(ports):
+            meta = assert_finished_session(port["meta"], port["stats"])
+            check(
+                meta["files"]["pcapng"] == port["output"],
+                "port #{} meta records a different pcapng path".format(index + 1),
+            )
+            check(
+                meta["stats"]["packets"] == 1,
+                "port #{} final packet count is {}".format(
+                    index + 1, meta["stats"]["packets"]
+                ),
+            )
+            finished.append(meta)
+        info0, ports0 = pcap_ports(ports[0]["output"])
+        info1, ports1 = pcap_ports(ports[1]["output"])
+        check(
+            ports0 == [41000] and len(info0["packets"]) == 1,
+            "port #1 pcapng contains {}".format(ports0),
+        )
+        check(
+            ports1 == [42000] and len(info1["packets"]) == 1,
+            "port #2 pcapng contains {}".format(ports1),
+        )
+
+        # Daemon-side prechecks return a concrete 400 invalid_config, never a
+        # 503/worker_unavailable, for configs the worker would reject.
+        invalid_cases = [
+            (
+                "duplicate output",
+                multiport_config(
+                    [
+                        {"iface": first.host_if, "output": output0},
+                        {"iface": second.host_if, "output": output0},
+                    ]
+                ),
+                ("collides", "distinct"),
+            ),
+            (
+                "duplicate stats",
+                multiport_config(
+                    [
+                        {
+                            "iface": first.host_if,
+                            "output": output0,
+                            "stats": True,
+                            "stats_path": context.scratch_path("mp-shared.stats.jsonl"),
+                        },
+                        {
+                            "iface": second.host_if,
+                            "output": output1,
+                            "stats": True,
+                            "stats_path": context.scratch_path("mp-shared.stats.jsonl"),
+                        },
+                    ]
+                ),
+                ("stats", "collides"),
+            ),
+            (
+                "ring over 192MB",
+                multiport_config(
+                    [
+                        {"iface": first.host_if, "output": output0},
+                        {"iface": second.host_if, "output": output1},
+                    ],
+                    ring_buffer="128MB",
+                ),
+                ("aggregate ring buffer", "192"),
+            ),
+        ]
+        for label, bad_text, fragments in invalid_cases:
+            write_private_text(config, bad_text)
+            status_code, payload = api_json(daemon.socket_path, "POST", API + "/capture/start")
+            error = check_error_response(status_code, payload, 400, "invalid_config")
+            message = error["message"]
+            for fragment in fragments:
+                check(
+                    fragment in message,
+                    "{} error does not name {!r}: {}".format(label, fragment, message),
+                )
+            check(
+                "worker_unavailable" not in json.dumps(payload),
+                "{} was wrapped as a service-unavailable error: {}".format(label, payload),
+            )
+            after_invalid = status(daemon.socket_path)
+            check(
+                after_invalid["state"] == "idle",
+                "{} left the daemon in state {!r}".format(label, after_invalid["state"]),
+            )
+            check(
+                after_invalid["worker_pid"] is None,
+                "{} started a worker despite the precheck".format(label),
+            )
+
+        # A valid multi-port config must still start after the rejected ones.
+        write_private_text(config, valid_text)
+        recovered = start_capture(daemon.socket_path)
+        check(
+            recovered["session"]["multi_port"] is True,
+            "the recovered session is not multi-port",
+        )
+        wait_worker_stable(daemon.socket_path, recovered["worker_pid"])
         stop_capture(daemon.socket_path)
-        return {"multi_port": "started"}
+        return {
+            "multi_port": "started",
+            "ports": [port["output"] for port in ports],
+            "prechecks": [label for label, _text, _fragments in invalid_cases],
+        }
     finally:
         daemon.stop()
         first.destroy()
@@ -2207,19 +3064,104 @@ def scenario_stats_path_derived(context):
         topology.destroy()
 
 
+def scenario_stats_disabled(context):
+    """`stats = false` must not create a stats journal (issue #26 P2-6).
+
+    Capture still runs and archives frames; only the event stream must be
+    absent. The session status reports no stats path, the meta records null,
+    and no derived `.stats.jsonl` appears next to the output.
+    """
+    topology = VethTopology(context, "s4", mtu=9000)
+    topology.create()
+    config = context.scratch_path("stats-disabled.toml")
+    output = context.scratch_path("stats-disabled.pcapng")
+    write_private_text(
+        config,
+        base_config(
+            topology.host_if,
+            output,
+            filter_expression="port=40000",
+            stats_disabled=True,
+        ),
+    )
+    daemon = Daemon(context, "stats-disabled", config)
+    daemon.start()
+    try:
+        daemon.wait_ready()
+        started = start_capture(daemon.socket_path)
+        session = session_paths(started)
+        session_id = session["session_id"]
+        check(
+            session["stats"] is None,
+            "stats = false still reports a stats path: {}".format(session["stats"]),
+        )
+        derived = derived_stats_path(output, session_id)
+        check(
+            not os.path.exists(derived),
+            "stats = false created the derived stats file {}".format(derived),
+        )
+        wait_worker_stable(daemon.socket_path, started["worker_pid"])
+        send_marker_burst(topology, context, "s4", 40000, count=2)
+        # No stats journal exists to wait on by design. The worker's periodic
+        # stdout stats line is the observable evidence that both frames were
+        # archived; waiting for it avoids a blind sleep hiding a dropped frame.
+        wait_until(
+            lambda: re.search(r"packets=2\b", daemon.log()) is not None,
+            10,
+            "stats-disabled capture to archive 2 packets",
+        )
+        stopped = stop_capture(daemon.socket_path)
+        meta = read_json(stopped["session"]["meta"])
+        check(meta["status"] == "finished", "stats-disabled meta is not finished")
+        check(
+            meta["files"]["stats_jsonl"] is None,
+            "stats = false meta records a stats file: {}".format(
+                meta["files"]["stats_jsonl"]
+            ),
+        )
+        check(
+            meta["stats"]["packets"] == 2,
+            "stats = false captured {} packets, expected 2".format(
+                meta["stats"]["packets"]
+            ),
+        )
+        info, ports = pcap_ports(stopped["session"]["output"])
+        check(
+            ports == [40000, 40000] and len(info["packets"]) == 2,
+            "stats = false pcapng content is wrong: {}".format(ports),
+        )
+        leftovers = [
+            name
+            for name in os.listdir(context.scratch)
+            if name.startswith("stats-disabled") and name.endswith(".stats.jsonl")
+        ]
+        check(
+            not leftovers,
+            "stats = false left stats files behind: {}".format(leftovers),
+        )
+        return {"stats": None, "packets": meta["stats"]["packets"]}
+    finally:
+        daemon.stop()
+        topology.destroy()
+
+
 SCENARIOS = {
     "socket-permissions": scenario_socket_permissions,
     "api-lifecycle": scenario_api_lifecycle,
     "worker-lifetime": scenario_worker_lifetime,
     "config-edit": scenario_config_edit,
     "hot-userspace": scenario_hot_userspace,
+    "continuous-control": scenario_continuous_control,
+    "reload-timeout": scenario_reload_timeout,
     "hot-veth": scenario_hot_veth,
     "restart-sessions": scenario_restart_sessions,
+    "extensionless-output": scenario_extensionless_output,
     "compat-alias": scenario_compat_alias,
     "multiport": scenario_multiport,
     "stats-path": scenario_stats_path,
     "stats-path-cross-fs": scenario_stats_path_cross_fs,
     "stats-path-derived": scenario_stats_path_derived,
+    "stats-disabled": scenario_stats_disabled,
 }
 
 
@@ -2229,6 +3171,10 @@ def main():
     parser.add_argument("--nsm-cap", required=True)
     parser.add_argument("--nsmbit")
     parser.add_argument("--nsmbit-probe")
+    parser.add_argument(
+        "--flood",
+        help="test-only raw_flood binary for the continuous-control scenario",
+    )
     parser.add_argument("--artifacts", required=True)
     parser.add_argument("--os-label", required=True)
     parser.add_argument("--scenario", action="append", required=True)
