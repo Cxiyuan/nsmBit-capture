@@ -1005,6 +1005,7 @@ fn global_stop_reason() -> Option<ExitReason> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     backend: &mut AyaBackend,
     writer: &mut PcapNgWriter,

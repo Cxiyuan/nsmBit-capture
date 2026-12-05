@@ -505,7 +505,8 @@ fn parse_proto(raw: &str) -> Result<u8, String> {
         "icmp" => Ok(IPPROTO_ICMP),
         "icmpv6" => Ok(IPPROTO_ICMPV6),
         other => other.parse::<u8>().map_err(|_| {
-            format!("unknown protocol; use tcp, udp, icmp, icmpv6 or an IP protocol number 0-255")
+            "unknown protocol; use tcp, udp, icmp, icmpv6 or an IP protocol number 0-255"
+                .to_string()
         }),
     }
 }

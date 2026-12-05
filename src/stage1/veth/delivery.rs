@@ -906,13 +906,8 @@ fn drain_queue(
 }
 
 fn discard_queue(receiver: &Receiver<Frame>, state: &EngineState) {
-    loop {
-        match receiver.try_recv() {
-            Ok(_) => {
-                state.shutdown_queue_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-        }
+    while receiver.try_recv().is_ok() {
+        state.shutdown_queue_dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
