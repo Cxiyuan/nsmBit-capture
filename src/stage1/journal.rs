@@ -77,6 +77,20 @@ impl StatsJournal {
     }
 
     pub fn stats(&mut self, stats: &CaptureStats, elapsed_seconds: u64) -> Result<(), ProbeError> {
+        self.stats_with_shutdown(stats, elapsed_seconds, 0)
+    }
+
+    /// Periodic `stats` event with the current shutdown backlog count.
+    ///
+    /// The count is zero until the capture starts stopping; the final `stop`
+    /// event carries the number of records that were still queued after the
+    /// bounded drain (issue #4).
+    pub fn stats_with_shutdown(
+        &mut self,
+        stats: &CaptureStats,
+        elapsed_seconds: u64,
+        shutdown_drops: u64,
+    ) -> Result<(), ProbeError> {
         self.emit(&json!({
             "event": "stats",
             "schema_version": SCHEMA_VERSION,
@@ -87,6 +101,7 @@ impl StatsJournal {
                 "packets": stats.packets,
                 "bytes": stats.bytes,
                 "drops": stats.drops,
+                "shutdown_drops": shutdown_drops,
             },
         }))
     }
@@ -96,6 +111,18 @@ impl StatsJournal {
         stats: &CaptureStats,
         duration_seconds: u64,
         exit_reason: &str,
+    ) -> Result<(), ProbeError> {
+        self.stop_with_shutdown(stats, duration_seconds, exit_reason, 0)
+    }
+
+    /// Final `stop` event including records that could not be drained before
+    /// shutdown (issue #4).
+    pub fn stop_with_shutdown(
+        &mut self,
+        stats: &CaptureStats,
+        duration_seconds: u64,
+        exit_reason: &str,
+        shutdown_drops: u64,
     ) -> Result<(), ProbeError> {
         self.emit(&json!({
             "event": "stop",
@@ -107,6 +134,7 @@ impl StatsJournal {
                 "packets": stats.packets,
                 "bytes": stats.bytes,
                 "drops": stats.drops,
+                "shutdown_drops": shutdown_drops,
             },
             "exit_reason": exit_reason,
         }))

@@ -10,6 +10,10 @@
 //! * startup self-checks with explicit exit codes and human-readable errors;
 //! * userspace filtering (protocol / IP / port, comma = AND);
 //! * the `.meta.json` and `.stats.jsonl` engine contract;
+//! * optional multi-port capture through a `[[capture]]` config array: one
+//!   independent pcapng/meta/stats stream, ring buffer and counter set per
+//!   interface, with aggregate memory/CPU/disk limits and per-port failure
+//!   isolation;
 //! * resource hard limits (duration, file size, disk reserve, memory) and
 //!   safe SIGINT/SIGTERM shutdown.
 //!

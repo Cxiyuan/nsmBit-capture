@@ -1,6 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backend::aya_backend::AyaBackend;
@@ -42,8 +42,41 @@ impl fmt::Display for StopReason {
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Why a global multi-port stop was requested. `0` means "no resource stop":
+/// SIGINT/SIGTERM keeps the stage-1 `signal` reason.
+pub(crate) const STOP_KIND_NONE: u8 = 0;
+pub(crate) const STOP_KIND_DISK: u8 = 2;
+pub(crate) const STOP_KIND_MEMORY: u8 = 3;
+pub(crate) const STOP_KIND_CPU: u8 = 4;
+
+static STOP_KIND: AtomicU8 = AtomicU8::new(STOP_KIND_NONE);
+
 extern "C" fn request_stop(_: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Requests a stop from the multi-port resource monitor.
+///
+/// The first reason wins: if both a signal and a resource limit are observed,
+/// the resource reason is kept so the exit code and metadata do not hide a
+/// limit breach behind `signal`. The later `SIGINT`/`SIGTERM` is still honoured
+/// through the same flag.
+pub(crate) fn request_resource_stop(kind: u8) {
+    debug_assert!(matches!(
+        kind,
+        STOP_KIND_DISK | STOP_KIND_MEMORY | STOP_KIND_CPU
+    ));
+    let _ = STOP_KIND.compare_exchange(
+        STOP_KIND_NONE,
+        kind,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn resource_stop_kind() -> u8 {
+    STOP_KIND.load(Ordering::SeqCst)
 }
 
 /// Installs SIGINT/SIGTERM handlers that only set `STOP_REQUESTED`.

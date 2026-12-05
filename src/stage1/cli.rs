@@ -11,7 +11,8 @@ use super::limits::{
 };
 use crate::model::{DEFAULT_SNAPLEN, RING_BUFFER_BYTES_MAX, STAGE1_RING_BUFFER_BYTES};
 
-const ABOUT: &str = "Capture mirrored (SPAN) traffic on one interface into a standard pcapng file";
+const ABOUT: &str =
+    "Capture mirrored (SPAN) traffic on one or more interfaces into standard pcapng files";
 
 const LONG_ABOUT: &str = "\
 nsmbit attaches an eBPF/XDP program to a mirror/SPAN interface. The program
@@ -24,7 +25,11 @@ engine. Filtering happens in userspace; non-matching packets are not written
 but are still passed to the host.
 
 Settings may come from a TOML file (--config PATH, see nsmbit.toml.example)
-instead of the command line. Explicit command-line flags override the file.";
+instead of the command line. Explicit command-line flags override the file.
+Several mirror interfaces can be captured at once by adding one [[capture]]
+table per port; each port then gets its own pcapng/meta/stats files, ring
+buffer and counters, while one process enforces the aggregate resource
+budget. Without [[capture]], nsmbit keeps the single-port behaviour.";
 
 const AFTER_HELP: &str = "\
 SIZES
@@ -46,6 +51,24 @@ CONFIG FILE
   (syntax, ranges, filter and path writability) without attaching XDP,
   requiring root, or creating pcapng/meta/stats files. It reports config_ok
   and exits 0 when the configuration is usable.
+
+MULTI-INTERFACE
+  Add one [[capture]] table per mirror port (iface and output are mandatory;
+  snaplen, filter, ring_buffer, stats and stats_path may be set per port).
+  Shared duration, max_file_size, reserve_size, ring_buffer and stats_interval
+  stay at the top level. --iface/--output/--filter/--stats-json cannot be used
+  with [[capture]] because they would be ambiguous. Duplicate interfaces and
+  overlapping pcapng/meta/stats paths are rejected. The aggregate ring buffer
+  of all ports is limited to 192MB (for example 128MB+64MB or 3x64MB, because
+  a ring is resident roughly twice), resident memory to 512 MiB and process
+  CPU to two cores; crossing a hard limit stops all ports safely with a
+  non-zero exit code.
+
+STOP ACCOUNTING
+  On SIGINT/SIGTERM or a configured limit, nsmbit drains the ring for at most
+  250ms. Any records still queued after that are counted as stats.shutdown_drops
+  instead of being discarded silently; drops and shutdown_drops are reported
+  separately.
 
 EXIT CODES
   0  normal stop (duration reached, file-size limit, SIGINT/SIGTERM)

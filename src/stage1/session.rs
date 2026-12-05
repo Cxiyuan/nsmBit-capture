@@ -31,7 +31,8 @@ use super::RingBufferObject;
 use crate::backend::aya_backend::AyaBackend;
 use crate::capture::{
     check_interface, check_kernel, install_signal_handlers, monotonic_timestamp_ns, require_root,
-    stop_requested, wall_clock_offset_ns, POLL_SLICE,
+    resource_stop_kind, stop_requested, wall_clock_offset_ns, POLL_SLICE, STOP_KIND_CPU,
+    STOP_KIND_DISK, STOP_KIND_MEMORY,
 };
 use crate::error::{interface, io as io_error, usage, ProbeError};
 use crate::model::{
@@ -40,6 +41,8 @@ use crate::model::{
 use crate::net::{self, PromiscGuard};
 use crate::pcapng::PcapNgWriter;
 use crate::sysinfo;
+
+mod multi;
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -63,6 +66,8 @@ enum ExitReason {
     Duration,
     FileSize,
     DiskFull,
+    /// Aggregate memory or CPU budget crossed while capturing several ports.
+    ResourceLimit,
     Error,
 }
 
@@ -73,6 +78,7 @@ impl ExitReason {
             Self::Duration => "duration",
             Self::FileSize => "file_size",
             Self::DiskFull => "disk_full",
+            Self::ResourceLimit => "resource_limit",
             Self::Error => "error",
         }
     }
@@ -88,7 +94,26 @@ pub fn run(
     explicit: &ExplicitFlags,
     objects: &[RingBufferObject],
 ) -> Result<i32, ProbeError> {
-    let config = build_config(&args, explicit)?;
+    let file = match &args.config {
+        Some(path) => Some(config::load(path)?),
+        None => None,
+    };
+
+    // A `[[capture]]` array selects the multi-port path. Everything else keeps
+    // the stage-1/stage-2 single-port behaviour byte for byte.
+    if let Some(config_file) = file.as_ref() {
+        if let Some(ports) = config_file.capture.as_ref() {
+            if ports.is_empty() {
+                return Err(usage(
+                    "config file has an empty `capture` array; define at least one [[capture]] \
+                     port or remove the key to use single-port mode",
+                ));
+            }
+            return multi::run(&args, explicit, config_file, objects);
+        }
+    }
+
+    let config = build_config(&args, explicit, file.as_ref())?;
 
     // `--check-config` validates the effective configuration (file + command
     // line) without privileges, an interface lookup or XDP attach, and without
@@ -135,18 +160,18 @@ pub fn run(
     run_session(&config, object, ifindex, reserve_bytes)
 }
 
-/// Resolves the effective configuration: `--config` file values first, then
-/// explicit command-line flags, then the documented defaults.
-fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, ProbeError> {
-    let file = match &args.config {
-        Some(path) => Some(config::load(path)?),
-        None => None,
-    };
-
-    let iface = match (
-        &args.iface,
-        file.as_ref().and_then(|file| file.iface.as_ref()),
-    ) {
+/// Resolves the effective single-port configuration: `--config` file values
+/// first, then explicit command-line flags, then the documented defaults.
+///
+/// The multi-port planner calls this once per `[[capture]]` table with a
+/// synthesized file view, so both modes share exactly the same validation and
+/// command-line precedence rules.
+fn build_config(
+    args: &CaptureArgs,
+    explicit: &ExplicitFlags,
+    file: Option<&FileConfig>,
+) -> Result<Config, ProbeError> {
+    let iface = match (&args.iface, file.and_then(|file| file.iface.as_ref())) {
         (Some(iface), _) => iface.clone(),
         (None, Some(iface)) => iface.clone(),
         (None, None) => {
@@ -157,10 +182,7 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     };
     net::validate_iface_name(&iface)?;
 
-    let output = match (
-        &args.output,
-        file.as_ref().and_then(|file| file.output.as_ref()),
-    ) {
+    let output = match (&args.output, file.and_then(|file| file.output.as_ref())) {
         (Some(output), _) => output.clone(),
         (None, Some(output)) => output.clone(),
         (None, None) => {
@@ -173,8 +195,7 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     let duration = if explicit.duration {
         args.duration
     } else {
-        file.as_ref()
-            .and_then(|file| file.duration)
+        file.and_then(|file| file.duration)
             .unwrap_or(limits::DEFAULT_DURATION_SECONDS)
     };
     if !(1..=limits::MAX_DURATION_SECONDS).contains(&duration) {
@@ -188,7 +209,7 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     let max_file_size = if explicit.max_file_size {
         args.max_file_size
     } else {
-        match file.as_ref().and_then(|file| file.max_file_size.as_ref()) {
+        match file.and_then(|file| file.max_file_size.as_ref()) {
             Some(value) => config::max_file_size(value)?,
             None => limits::MAX_FILE_SIZE_BYTES_DEFAULT,
         }
@@ -197,9 +218,7 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     let snaplen = if explicit.snaplen {
         args.snaplen
     } else {
-        file.as_ref()
-            .and_then(|file| file.snaplen)
-            .unwrap_or(DEFAULT_SNAPLEN)
+        file.and_then(|file| file.snaplen).unwrap_or(DEFAULT_SNAPLEN)
     };
     if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
         return Err(usage(format!(
@@ -213,7 +232,7 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     let ring_buffer_bytes = if explicit.ring_buffer {
         args.ring_buffer
     } else {
-        match file.as_ref().and_then(|file| file.ring_buffer.as_ref()) {
+        match file.and_then(|file| file.ring_buffer.as_ref()) {
             Some(value) => config::ring_buffer(value)?,
             None => STAGE1_RING_BUFFER_BYTES,
         }
@@ -222,7 +241,7 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     let reserve_size = if explicit.reserve_size {
         args.reserve_size
     } else {
-        match file.as_ref().and_then(|file| file.reserve_size.as_ref()) {
+        match file.and_then(|file| file.reserve_size.as_ref()) {
             Some(value) => Some(config::reserve_size(value)?),
             None => None,
         }
@@ -231,8 +250,7 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     let stats_interval = if explicit.stats_interval {
         args.stats_interval
     } else {
-        file.as_ref()
-            .and_then(|file| file.stats_interval)
+        file.and_then(|file| file.stats_interval)
             .unwrap_or(limits::STATS_INTERVAL_SECONDS_DEFAULT)
     };
     if !(1..=limits::STATS_INTERVAL_SECONDS_MAX).contains(&stats_interval) {
@@ -262,8 +280,8 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
         ));
     }
 
-    let stats_json = resolve_stats(args, explicit, file.as_ref(), &output, &meta_path)?;
-    let filter = resolve_filter(args, explicit, file.as_ref())?;
+    let stats_json = resolve_stats(args, explicit, file, &output, &meta_path)?;
+    let filter = resolve_filter(args, explicit, file)?;
 
     Ok(Config {
         iface,
@@ -372,7 +390,10 @@ fn check_config_paths(config: &Config) -> Result<(), ProbeError> {
     check_target(&config.output, "output")?;
     check_target(&config.meta_path, "meta")?;
     if let Some(path) = &config.stats_json {
-        check_target(path, "stats")?;
+        // The journal opens this exact path with O_NOFOLLOW and truncates it,
+        // so symlinks and existing-but-unwritable files must fail here instead
+        // of at capture start (issue #5).
+        config::ensure_stats_target(path)?;
     }
     Ok(())
 }
@@ -615,6 +636,47 @@ fn finish_session(
         }
     };
 
+    // Stop the kernel producer before final accounting. Records that were
+    // already queued when the bounded drain stopped (issue #4) are then counted
+    // instead of disappearing silently when the backend is dropped. Detaching
+    // only stops new copies; the pcapng bytes already in userspace are still
+    // flushed by `writer.finish()` below.
+    let mut shutdown_drops = 0u64;
+    let detached = match backend.finish() {
+        Ok(()) => true,
+        Err(error) => {
+            failures.push(error);
+            reason = ExitReason::Error;
+            false
+        }
+    };
+    if detached {
+        // With the producer detached this loop terminates: the ring buffer
+        // can no longer grow. Parse/filter the backlog so only records that
+        // would have reached the pcapng file are counted as shutdown loss.
+        let filter = config.filter.as_ref();
+        backend.drain_available(usize::MAX, &mut |data| {
+            match parse_record(data) {
+                None => stats.user_drops = stats.user_drops.saturating_add(1),
+                Some(record) => {
+                    if filter.is_none_or(|filter| filter.matches(record.payload)) {
+                        shutdown_drops = shutdown_drops.saturating_add(1);
+                    } else {
+                        stats.filtered = stats.filtered.saturating_add(1);
+                    }
+                }
+            }
+            true
+        });
+    }
+    if shutdown_drops > 0 {
+        eprintln!(
+            "warning: {shutdown_drops} records were still queued after the {STOP_DRAIN_BUDGET:?} \
+             shutdown drain and could not be written to {}; counted as stats.shutdown_drops",
+            config.output.display()
+        );
+    }
+
     let kernel_drops = match backend.drops() {
         Ok(drops) => drops,
         Err(error) => {
@@ -627,17 +689,12 @@ fn finish_session(
     };
     stats.drops = kernel_drops.saturating_add(stats.user_drops);
 
-    // Persist captured data before detaching anything.
+    // Persist captured data before touching the interface state.
     if let Err(error) = writer.finish() {
         failures.push(error);
         if reason != ExitReason::DiskFull {
             reason = ExitReason::Error;
         }
-    }
-
-    if let Err(error) = backend.finish() {
-        failures.push(error);
-        reason = ExitReason::Error;
     }
 
     if let Some(guard) = promisc_guard {
@@ -664,7 +721,9 @@ fn finish_session(
                 }
             }
         }
-        if let Err(error) = journal.stop(stats, duration_seconds, reason.as_str()) {
+        if let Err(error) =
+            journal.stop_with_shutdown(stats, duration_seconds, reason.as_str(), shutdown_drops)
+        {
             // The `stop` event is part of the contract; losing it is a write
             // failure, so the process must exit non-zero.
             failures.push(error);
@@ -677,12 +736,13 @@ fn finish_session(
     // must not keep claiming `exit_reason: "signal"` for a failed shutdown
     // (issue #9 P3-1).
     let primary_error = failures.first().map(|error| error.to_string());
-    if let Err(error) = info.write_final(
+    if let Err(error) = info.write_final_with_shutdown(
         stats,
         start_wall,
         end_wall,
         reason.as_str(),
         primary_error.as_deref(),
+        shutdown_drops,
     ) {
         // The running marker must not outlive the process.
         discard_stale_running_meta(info);
@@ -693,7 +753,15 @@ fn finish_session(
     for failure in &failures {
         eprintln!("error: {failure}");
     }
-    print_summary(config, stats, mode, reason, kernel_drops, duration_seconds);
+    print_summary(
+        config,
+        stats,
+        mode,
+        reason,
+        kernel_drops,
+        shutdown_drops,
+        duration_seconds,
+    );
 
     exit_code_for(reason, &failures)
 }
@@ -701,7 +769,7 @@ fn finish_session(
 fn exit_code_for(reason: ExitReason, failures: &[ProbeError]) -> i32 {
     match reason {
         ExitReason::Signal | ExitReason::Duration | ExitReason::FileSize => 0,
-        ExitReason::DiskFull => 5,
+        ExitReason::DiskFull | ExitReason::ResourceLimit => 5,
         ExitReason::Error => failures
             .iter()
             .map(ProbeError::exit_code)
@@ -792,9 +860,30 @@ const CONTROL_CHECK_RECORDS: usize = 256;
 
 /// Time budget for draining records that were already queued when a stop was
 /// requested. This preserves the stage-1 guarantee that a signal/shutdown does
-/// not discard the ring backlog, while still bounding shutdown latency under
+/// not ignore the ring backlog, while still bounding shutdown latency under
 /// sustained traffic (issue #10).
+///
+/// The budget is not a silent discard: `finish_session` detaches the producer
+/// and counts every record that is still queued afterwards as
+/// `stats.shutdown_drops` (issue #4).
 const STOP_DRAIN_BUDGET: Duration = Duration::from_millis(250);
+
+/// Maps the process-wide stop flag to an exit reason.
+///
+/// A plain SIGINT/SIGTERM keeps the historical `signal` reason. When the
+/// multi-port resource monitor had to stop the process, its reason wins so the
+/// metadata and exit code expose the breach instead of claiming an operator
+/// signal.
+fn global_stop_reason() -> Option<ExitReason> {
+    if !stop_requested() {
+        return None;
+    }
+    Some(match resource_stop_kind() {
+        STOP_KIND_DISK => ExitReason::DiskFull,
+        STOP_KIND_MEMORY | STOP_KIND_CPU => ExitReason::ResourceLimit,
+        _ => ExitReason::Signal,
+    })
+}
 
 fn capture_loop(
     backend: &mut AyaBackend,
@@ -864,8 +953,8 @@ fn capture_loop(
             backend.poll_batch(POLL_SLICE, CONTROL_CHECK_RECORDS, &mut callback)?;
 
             if write_error.borrow().is_none() && !file_limit_reached.get() {
-                stop_reason = if stop_requested() {
-                    Some(ExitReason::Signal)
+                stop_reason = if let Some(reason) = global_stop_reason() {
+                    Some(reason)
                 } else if start.elapsed() >= config.duration {
                     Some(ExitReason::Duration)
                 } else {
@@ -1029,6 +1118,7 @@ fn print_summary(
     mode: Mode,
     reason: ExitReason,
     kernel_drops: u64,
+    shutdown_drops: u64,
     duration_seconds: u64,
 ) {
     let stats_jsonl = config
@@ -1038,7 +1128,7 @@ fn print_summary(
         .unwrap_or_else(|| "none".to_string());
     println!(
         "capture_complete reason={} mode={} packets={} bytes={} drops={} kernel_drops={} \
-         user_drops={} filtered={} duration_seconds={duration_seconds} pcapng={} meta={} \
+         user_drops={} shutdown_drops={shutdown_drops} filtered={} duration_seconds={duration_seconds} pcapng={} meta={} \
          stats_jsonl={stats_jsonl}",
         reason.as_str(),
         mode.as_str(),

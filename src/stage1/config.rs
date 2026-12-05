@@ -8,7 +8,9 @@
 //! line, so a mistyped option never silently falls back to a default.
 
 use std::ffi::CString;
+use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -22,6 +24,14 @@ use crate::model::{RING_BUFFER_BYTES_MAX, STAGE1_RING_BUFFER_BYTES};
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    /// Multi-port capture: one `[[capture]]` table per mirror interface.
+    ///
+    /// When this array is present the flat `iface`/`output`/`filter`/`stats`
+    /// keys at the top level are rejected, because they would be ambiguous.
+    /// Shared runtime settings (`duration`, `max_file_size`, `snaplen`,
+    /// `reserve_size`, `ring_buffer`, `stats_interval`) stay at the top level
+    /// and act as defaults for every port.
+    pub capture: Option<Vec<CapturePort>>,
     /// Mirror/SPAN interface, for example `"ens192"`.
     pub iface: Option<String>,
     /// Output pcapng path, for example `"/var/tmp/mirror.pcapng"`.
@@ -44,6 +54,30 @@ pub struct FileConfig {
     pub stats_path: Option<PathBuf>,
     /// Seconds between periodic `stats` events (`1..=300`).
     pub stats_interval: Option<u64>,
+}
+
+/// One `[[capture]]` table in a multi-port configuration file.
+///
+/// `iface` and `output` are mandatory; every other key falls back to the
+/// top-level shared setting (`snaplen`, `ring_buffer`) or to the documented
+/// default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturePort {
+    /// Mirror/SPAN interface for this capture port.
+    pub iface: String,
+    /// Output pcapng path for this capture port.
+    pub output: PathBuf,
+    /// Optional per-port snaplen override.
+    pub snaplen: Option<u32>,
+    /// Optional per-port userspace filter.
+    pub filter: Option<String>,
+    /// Optional per-port ring buffer capacity (`"64MB"` or `"128MB"`).
+    pub ring_buffer: Option<String>,
+    /// Optional per-port `.stats.jsonl` switch.
+    pub stats: Option<bool>,
+    /// Optional per-port `.stats.jsonl` path.
+    pub stats_path: Option<PathBuf>,
 }
 
 /// Loads and parses a TOML configuration file.
@@ -115,13 +149,14 @@ pub fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// `--check-config` check: the target's parent directory exists and is
-/// writable, without creating any file.
+/// `--check-config` check for the pcapng and meta paths: the target's parent
+/// directory exists and is writable, without creating any file.
 ///
-/// The check uses `access(2)` on the parent (create + traverse permission) and
-/// never opens the target, so a successful check leaves no pcapng/meta/stats
-/// artefact behind. Interface existence, root and free-space reserve are
-/// runtime checks performed when the capture actually starts.
+/// The runtime writers create a temporary sibling file and `rename(2)` it over
+/// the final path, so an existing read-only file at the target does not block
+/// the capture (only the directory permissions matter) and a symlink is
+/// replaced rather than followed. The check therefore only inspects the
+/// parent, exactly like the runtime path.
 pub fn ensure_writable_target(path: &Path, label: &str) -> Result<(), ProbeError> {
     let parent = parent_dir(path);
     if !parent.is_dir() {
@@ -130,7 +165,77 @@ pub fn ensure_writable_target(path: &Path, label: &str) -> Result<(), ProbeError
             parent.display()
         )));
     }
+    ensure_directory_writable(parent, label)
+}
 
+/// `--check-config` check for the `.stats.jsonl` path.
+///
+/// Unlike the pcapng/meta writers, `StatsJournal::create` opens the exact
+/// configured path with `O_NOFOLLOW` and truncates it. A successful
+/// `--check-config` must therefore reject the two cases that would later fail
+/// at startup (issue #5):
+///
+/// * the path itself is a symbolic link (`O_NOFOLLOW` -> ELOOP);
+/// * the path already exists but cannot be opened for writing (EACCES/EROFS).
+///
+/// The existing file is opened for writing *without* truncation, so the check
+/// never changes its contents or size.
+pub fn ensure_stats_target(path: &Path) -> Result<(), ProbeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                return Err(usage(format!(
+                    "stats path {} is a symbolic link; the stats journal is created with \
+                     O_NOFOLLOW, so choose a regular file path",
+                    path.display()
+                )));
+            }
+            if file_type.is_dir() {
+                return Err(usage(format!(
+                    "stats path {} is a directory; pass a file path",
+                    path.display()
+                )));
+            }
+            if !file_type.is_file() {
+                return Err(usage(format!(
+                    "stats path {} is not a regular file; pass a regular file path",
+                    path.display()
+                )));
+            }
+            // Opening write-only without truncation proves the same permission
+            // the runtime `create(true).truncate(true)` needs, and leaves the
+            // file untouched. O_NOFOLLOW keeps the check aligned with runtime.
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .map(|_| ())
+                .map_err(|error| {
+                    usage(format!(
+                        "stats path {} is not writable: {error}",
+                        path.display()
+                    ))
+                })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = parent_dir(path);
+            if !parent.is_dir() {
+                return Err(usage(format!(
+                    "stats directory {} does not exist; create it or choose another stats path",
+                    parent.display()
+                )));
+            }
+            ensure_directory_writable(parent, "stats")
+        }
+        Err(error) => Err(usage(format!(
+            "cannot inspect stats path {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_directory_writable(parent: &Path, label: &str) -> Result<(), ProbeError> {
     let c_parent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
         usage(format!(
             "{label} directory {} contains a NUL byte",
