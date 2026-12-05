@@ -646,6 +646,12 @@ int xdp_capture(struct xdp_md_min *ctx) {
     long copied;
     struct record_hdr *record;
 
+    __u64 small_len = cap_len;
+    if (small_len > CAPTURE_INLINE_BYTES)
+        small_len = CAPTURE_INLINE_BYTES;
+    if (small_len == 0)
+        return XDP_PASS;
+
     if (cap_len > CAPTURE_INLINE_BYTES) {
         record = bpf_ringbuf_reserve(
             &events, sizeof(struct record_hdr) + MAX_CAPTURE_BYTES, 0);
@@ -672,10 +678,10 @@ int xdp_capture(struct xdp_md_min *ctx) {
             return XDP_PASS;
         }
         record->ts_ns = bpf_ktime_get_ns();
-        record->cap_len = (__u32)cap_len;
+        record->cap_len = (__u32)small_len;
         record->orig_len = orig_len;
         payload = (void *)((unsigned long)record + sizeof(struct record_hdr));
-        copied = bpf_xdp_load_bytes(ctx, 0, payload, (__u32)cap_len);
+        copied = bpf_xdp_load_bytes(ctx, 0, payload, (__u32)small_len);
         if (copied < 0) {
             bpf_ringbuf_discard(record, 0);
             count_drop();
