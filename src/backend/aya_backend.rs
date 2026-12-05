@@ -161,7 +161,8 @@ impl AyaBackend {
     ///
     /// The loop condition is checked before taking the next item, so hitting
     /// the bound never consumes a record that the next call will not process.
-    fn drain_available(
+    /// Stage 1 also calls this during its bounded shutdown drain.
+    pub(crate) fn drain_available(
         &mut self,
         max_records: usize,
         callback: &mut dyn FnMut(&[u8]) -> bool,

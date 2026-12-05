@@ -260,12 +260,6 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
             "output must not already use the .meta.json suffix; choose a .pcapng path",
         ));
     }
-    if meta_path.is_dir() {
-        return Err(usage(format!(
-            "meta path {} is a directory; the .meta.json path must be a file",
-            meta_path.display()
-        )));
-    }
 
     let stats_json = resolve_stats(args, explicit, file.as_ref(), &output, &meta_path)?;
     let filter = resolve_filter(args, explicit, file.as_ref())?;
@@ -331,12 +325,6 @@ fn resolve_stats(
                 "the stats path must differ from the output and from the derived .meta.json path",
             ));
         }
-        if path.is_dir() {
-            return Err(usage(format!(
-                "stats path {} is a directory; pass a .stats.jsonl file path",
-                path.display()
-            )));
-        }
         let parent = output_parent(path);
         if !parent.is_dir() {
             return Err(usage(format!(
@@ -375,13 +363,27 @@ fn resolve_filter(
 
 /// Validates that the configured targets can be created, without creating
 /// them. Used by `--check-config` only.
+///
+/// Runtime keeps the stage-1 behaviour for these paths: a directory sitting at
+/// the meta/stats path is discovered by the writer (`EISDIR`) and exits 5 with
+/// its normal error/cleanup path, not as a usage error.
 fn check_config_paths(config: &Config) -> Result<(), ProbeError> {
-    config::ensure_writable_target(&config.output, "output")?;
-    config::ensure_writable_target(&config.meta_path, "meta")?;
+    check_target(&config.output, "output")?;
+    check_target(&config.meta_path, "meta")?;
     if let Some(path) = &config.stats_json {
-        config::ensure_writable_target(path, "stats")?;
+        check_target(path, "stats")?;
     }
     Ok(())
+}
+
+fn check_target(path: &Path, label: &str) -> Result<(), ProbeError> {
+    if path.is_dir() {
+        return Err(usage(format!(
+            "{label} path {} is a directory; pass a file path",
+            path.display()
+        )));
+    }
+    config::ensure_writable_target(path, label)
 }
 
 fn print_check_ok(config: &Config) {
@@ -787,6 +789,12 @@ fn explain_attach_failure(error: ProbeError, iface: &str) -> ProbeError {
 /// in-flight record instead of resuming it in the next batch.
 const CONTROL_CHECK_RECORDS: usize = 256;
 
+/// Time budget for draining records that were already queued when a stop was
+/// requested. This preserves the stage-1 guarantee that a signal/shutdown does
+/// not discard the ring backlog, while still bounding shutdown latency under
+/// sustained traffic (issue #10).
+const STOP_DRAIN_BUDGET: Duration = Duration::from_millis(250);
+
 fn capture_loop(
     backend: &mut AyaBackend,
     writer: &mut PcapNgWriter,
@@ -804,6 +812,7 @@ fn capture_loop(
     let mut write_error: Option<ProbeError> = None;
 
     loop {
+        let mut stop_reason = None;
         // The callback mutably borrows the counters and writer. Ending its
         // scope before the loop reads them satisfies the borrow checker and
         // mirrors the stage-0 capture loop.
@@ -848,6 +857,35 @@ fn capture_loop(
             };
 
             backend.poll_batch(POLL_SLICE, CONTROL_CHECK_RECORDS, &mut callback)?;
+
+            if write_error.is_none() && !file_limit_reached {
+                stop_reason = if stop_requested() {
+                    Some(ExitReason::Signal)
+                } else if start.elapsed() >= config.duration {
+                    Some(ExitReason::Duration)
+                } else {
+                    None
+                };
+            }
+
+            // A stop request must not throw away replicas that were already
+            // queued: the stage-1 unbounded drain wrote them before it noticed
+            // the signal. Keep draining for a short, bounded budget so a
+            // SIGSTOP/flood backlog is still persisted, while sustained traffic
+            // cannot delay shutdown indefinitely (issue #10).
+            if stop_reason.is_some() {
+                let deadline = Instant::now() + STOP_DRAIN_BUDGET;
+                loop {
+                    let processed = backend.drain_available(CONTROL_CHECK_RECORDS, &mut callback);
+                    if processed == 0
+                        || write_error.is_some()
+                        || file_limit_reached
+                        || Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                }
+            }
         }
 
         if let Some(error) = write_error {
@@ -863,11 +901,8 @@ fn capture_loop(
         if file_limit_reached {
             return Ok(ExitReason::FileSize);
         }
-        if stop_requested() {
-            return Ok(ExitReason::Signal);
-        }
-        if start.elapsed() >= config.duration {
-            return Ok(ExitReason::Duration);
+        if let Some(reason) = stop_reason {
+            return Ok(reason);
         }
 
         let now = Instant::now();
