@@ -7,6 +7,8 @@ still reached the peer" an independent observation from the probe's pcapng.
 """
 
 import argparse
+import errno
+import hashlib
 import json
 import os
 import socket
@@ -313,6 +315,154 @@ def recv_marked(args):
     return 1
 
 
+def kernel_timestamp_ns(ancdata):
+    """Return the SO_TIMESTAMPNS/SCM_TIMESTAMPNS value from recvmsg ancdata.
+
+    The kernel timestamp is recorded in the receiving kernel with
+    CLOCK_REALTIME, which is the same clock the pcapng writer converts the XDP
+    monotonic T0 to. ``None`` means the ancillary data was absent.
+    """
+    types = {getattr(socket, "SCM_TIMESTAMPNS", 35), 35}
+    for level, kind, data in ancdata:
+        if level != socket.SOL_SOCKET or kind not in types or len(data) < 16:
+            continue
+        seconds, nanoseconds = struct.unpack("qq", data[:16])
+        return seconds * 1_000_000_000 + nanoseconds
+    return None
+
+
+def receive_stream(args):
+    """Receive exactly ``--count`` frames and record content plus arrival time.
+
+    Intended for the aggregate engine veths: the receiver runs in an isolated
+    network namespace with no IP addresses, so every non-outgoing frame is the
+    product's copy. Each frame is written to ``--frames-out`` as a 4-byte
+    big-endian length followed by the bytes, and a JSON record with length,
+    SHA-256 and a kernel (or userspace) arrival timestamp is written to
+    ``--out``. ``--allow-timeout`` lets fault-isolation tests stop at a
+    deadline instead of expecting every frame (the other engine is asserted
+    separately).
+    """
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    force_socket_buffer(sock, "SO_RCVBUFFORCE", 33, 64 * 1024 * 1024)
+    sock.bind((args.iface, 0))
+    sock.settimeout(1.0)
+
+    timestamp_mode = "userspace-time-ns"
+    timestamp_constant = getattr(socket, "SO_TIMESTAMPNS", 35)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, timestamp_constant, 1)
+        timestamp_mode = "kernel-realtime-ns"
+    except OSError:
+        pass
+
+    frames_handle = None
+    if args.frames_out:
+        descriptor = os.open(
+            args.frames_out,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            0o600,
+        )
+        frames_handle = os.fdopen(descriptor, "wb")
+        os.fchmod(frames_handle.fileno(), 0o600)
+
+    records = []
+    other_packet_type = 0
+    deadline = time.monotonic() + args.timeout
+    write_json(
+        args.ready_file,
+        {
+            "pid": os.getpid(),
+            "iface": args.iface,
+            "timestamp_mode": timestamp_mode,
+        },
+    )
+
+    try:
+        while len(records) < args.count and time.monotonic() < deadline:
+            try:
+                if timestamp_mode.startswith("kernel"):
+                    frame, ancdata, _flags, address = sock.recvmsg(
+                        65535, socket.CMSG_SPACE(16)
+                    )
+                    arrival = kernel_timestamp_ns(ancdata)
+                    if arrival is None:
+                        arrival = time.time_ns()
+                        timestamp_mode = "userspace-time-ns"
+                else:
+                    frame, address = sock.recvfrom(65535)
+                    arrival = time.time_ns()
+            except socket.timeout:
+                continue
+            except OSError as error:
+                # The fault-isolation scenario deliberately removes the veth
+                # (and its peer) while this receiver is bound. That is an
+                # expected end condition, not a hidden test pass: the JSON
+                # still records how many copies arrived before removal.
+                if error.errno in (
+                    errno.ENETDOWN, errno.ENODEV, errno.ENXIO, errno.EBADF,
+                ):
+                    break
+                raise
+
+            if address[2] == socket.PACKET_OUTGOING:
+                other_packet_type += 1
+                continue
+
+            digest = hashlib.sha256(frame).hexdigest()
+            records.append(
+                {
+                    "index": len(records),
+                    "length": len(frame),
+                    "sha256": digest,
+                    "arrival_ns": arrival,
+                    "packet_type": address[2],
+                }
+            )
+            if frames_handle is not None:
+                frames_handle.write(struct.pack(">I", len(frame)))
+                frames_handle.write(frame)
+    finally:
+        if frames_handle is not None:
+            frames_handle.close()
+        sock.close()
+
+    complete = len(records) == args.count
+    result = {
+        "iface": args.iface,
+        "expected": args.count,
+        "received": len(records),
+        "complete": complete,
+        "timed_out": not complete,
+        "timestamp_mode": timestamp_mode,
+        "outgoing_ignored": other_packet_type,
+        "frames": records,
+    }
+    write_json(args.out, result)
+
+    if complete:
+        print(
+            "recv-stream received={} expected={} timestamp_mode={}".format(
+                len(records), args.count, timestamp_mode
+            )
+        )
+        return 0
+    if args.allow_timeout:
+        print(
+            "recv-stream received={} expected={} timed_out=yes "
+            "allow_timeout=yes timestamp_mode={}".format(
+                len(records), args.count, timestamp_mode
+            )
+        )
+        return 0
+    print(
+        "recv-stream FAILED received={} expected={} timestamp_mode={}".format(
+            len(records), args.count, timestamp_mode
+        )
+    )
+    return 1
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="nsmBit e2e traffic helper")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -363,6 +513,16 @@ def build_parser():
     marked_recv.add_argument("--out", required=True)
     marked_recv.add_argument("--ready-file", required=True)
     marked_recv.set_defaults(func=recv_marked)
+
+    stream_recv = subparsers.add_parser("recv-stream")
+    stream_recv.add_argument("--iface", required=True)
+    stream_recv.add_argument("--count", type=int, required=True)
+    stream_recv.add_argument("--timeout", type=float, required=True)
+    stream_recv.add_argument("--out", required=True)
+    stream_recv.add_argument("--frames-out")
+    stream_recv.add_argument("--ready-file", required=True)
+    stream_recv.add_argument("--allow-timeout", action="store_true")
+    stream_recv.set_defaults(func=receive_stream)
 
     return parser
 

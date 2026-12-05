@@ -1,0 +1,355 @@
+name: Stage 4
+
+on:
+  pull_request:
+    branches-ignore:
+      - engine-zeek
+      - engine-suricata
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage4-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  stage4-config:
+    name: stage4-config (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Runs as the unprivileged runner user: --check-config only, no XDP, no
+      # interface lookup, no root and no capture artefacts. Covers the valid
+      # [veth]/[veth.symmetric]/[[veth.engine]] plans plus rejected conflicts,
+      # empty rules, duplicate interfaces and out-of-range values.
+      - name: Run the stage-4 config matrix
+        run: |
+          set -o pipefail
+          umask 077
+          python3 tests/e2e/stage4_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario config-matrix 2>&1 | tee stage4-config.log
+
+      - name: Upload config evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage4-config
+          artifacts-dir: artifacts
+          log-file: stage4-config.log
+          artifact-path: |
+            artifacts/
+            stage4-config.log
+
+  stage4-veth-copy:
+    name: stage4-veth-copy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # 1000 distinct frames: every engine veth must carry one full copy, with
+      # identical content/length/order on both engines and in the pcapng. The
+      # bidirectional run interleaves A->B and B->A and requires both
+      # directions on the same aggregate veth of both engines.
+      - name: Run dual-copy and bidirectional delivery tests
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage4_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario dual-copy \
+            --scenario bidirectional \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "stage4-veth-copy-${{ matrix.os }}.log"
+
+      - name: Upload delivery evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage4-veth-copy-${{ matrix.os }}
+          artifacts-dir: artifacts
+          log-file: stage4-veth-copy-${{ matrix.os }}.log
+          artifact-path: |
+            artifacts/
+            stage4-veth-copy-${{ matrix.os }}.log
+
+  stage4-filter:
+    name: stage4-filter (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # The symmetric matrix (nets AND ports AND proto, both directions),
+      # non-IP drop+count, VLAN/QinQ inner parsing with tags preserved, IPv6
+      # extension headers/fragments, and archive_filter=veth vs all. The
+      # truncated-header case proves a snaplen-cut header is forwarded and
+      # counted instead of silently dropped.
+      - name: Run the symmetric filter matrix and truncated-header case
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage4_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario filter-matrix \
+            --scenario truncated-header \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "stage4-filter-${{ matrix.os }}.log"
+
+      - name: Upload filter evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage4-filter-${{ matrix.os }}
+          artifacts-dir: artifacts
+          log-file: stage4-filter-${{ matrix.os }}.log
+          artifact-path: |
+            artifacts/
+            stage4-filter-${{ matrix.os }}.log
+
+  stage4-vlan-jumbo:
+    name: stage4-vlan-jumbo (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Engine veths have MTU 9000. A 9000-byte untagged, VLAN and QinQ frame
+      # must arrive complete at both engines and in the pcapng with the tags
+      # byte-for-byte preserved.
+      - name: Run 9000-byte VLAN/QinQ delivery test
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage4_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario vlan-jumbo \
+            --os-label "ubuntu-24.04-vlan-jumbo" 2>&1 | tee stage4-vlan-jumbo.log
+
+      - name: Upload jumbo evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage4-vlan-jumbo
+          artifacts-dir: artifacts
+          log-file: stage4-vlan-jumbo.log
+          artifact-path: |
+            artifacts/
+            stage4-vlan-jumbo.log
+
+  stage4-timestamp:
+    name: stage4-timestamp (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Verifies the pcapng IDB is 10^-6 s and its EPB timestamps are wall
+      # clock (CLOCK_REALTIME), then measures T1-T0 with the same clock:
+      # pcapng T0 vs the kernel SO_TIMESTAMPNS receive time on the engine veth.
+      # p99 and max must be <= 10 ms; the internal T_send-T0 histogram is
+      # reported as well. No realtime-minus-monotonic subtraction is used.
+      - name: Run timestamp and T1-T0 measurement
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage4_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario timestamp \
+            --os-label "ubuntu-24.04-timestamp" 2>&1 | tee stage4-timestamp.log
+
+      - name: Upload timestamp evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage4-timestamp
+          artifacts-dir: artifacts
+          log-file: stage4-timestamp.log
+          artifact-path: |
+            artifacts/
+            stage4-timestamp.log
+
+  stage4-lifecycle:
+    name: stage4-lifecycle (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Test-only fixtures:
+      #  * slow_sendto delays only AF_PACKET sendto(2), then calls the real
+      #    libc function, so the bounded queue and its counters run unchanged;
+      #  * frame_counter is a C receiver that is not Python-scheduling-limited.
+      - name: Build stage-4 test fixtures
+        run: |
+          set -euo pipefail
+          cc -shared -fPIC -O2 -o "$RUNNER_TEMP/slow_sendto.so" \
+            tests/e2e/slow_sendto.c -ldl
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/frame_counter" \
+            tests/e2e/frame_counter.c
+
+      # Missing / removed veth isolation, MTU mismatch refusal and counted
+      # mtu_errors, unprivileged permission failure, and a filled bounded
+      # queue without blocking capture or the pcapng.
+      - name: Run lifecycle, fault, permission and backpressure tests
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage4_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --slow-sendto "$RUNNER_TEMP/slow_sendto.so" \
+            --frame-counter "$RUNNER_TEMP/frame_counter" \
+            --scenario missing-engine \
+            --scenario both-engine-failure \
+            --scenario engine-removal \
+            --scenario mtu-mismatch \
+            --scenario permission \
+            --scenario backpressure \
+            --os-label "ubuntu-24.04-lifecycle" 2>&1 | tee stage4-lifecycle.log
+
+      - name: Upload lifecycle evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage4-lifecycle
+          artifacts-dir: artifacts
+          log-file: stage4-lifecycle.log
+          artifact-path: |
+            artifacts/
+            stage4-lifecycle.log
+
+  stage4-throughput:
+    name: stage4-throughput (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build release nsmbit
+        run: cargo build --release --locked --bin nsmbit
+
+      - name: Build throughput test fixtures
+        run: |
+          set -euo pipefail
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/raw_flood" \
+            tests/e2e/raw_flood.c
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/frame_counter" \
+            tests/e2e/frame_counter.c
+
+      # 1G functional record: 1500-byte frames paced at 81k pps for 2 s. It
+      # asserts capture accounting (captured + drops == sent) and the veth
+      # counter conservation; pps/CPU/captured/drops are recorded, not gated.
+      # The 64-byte burst records that loss is visible in the counters; 10G
+      # line-rate acceptance remains on real hardware.
+      - name: Run 1G functional record and oversubscription record
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage4_e2e.py \
+            --nsmbit "$PWD/target/release/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --raw-flood "$RUNNER_TEMP/raw_flood" \
+            --frame-counter "$RUNNER_TEMP/frame_counter" \
+            --build-label release \
+            --scenario throughput-1g \
+            --scenario oversubscription-record \
+            --os-label "ubuntu-24.04-stage4-throughput" 2>&1 | tee stage4-throughput.log
+
+      - name: Upload throughput evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage4-throughput
+          artifacts-dir: artifacts
+          log-file: stage4-throughput.log
+          artifact-path: |
+            artifacts/
+            stage4-throughput.log
