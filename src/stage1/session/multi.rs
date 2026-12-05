@@ -31,6 +31,7 @@ use crate::error::{internal, io as io_error, usage, ProbeError};
 use crate::stage1::cli::{CaptureArgs, ExplicitFlags};
 use crate::stage1::config::FileConfig;
 use crate::stage1::limits;
+use crate::stage1::veth::{self, VethHandle, VethPlan};
 use crate::stage1::RingBufferObject;
 
 use super::{
@@ -65,9 +66,15 @@ pub(super) fn run(
     explicit: &ExplicitFlags,
     file: &FileConfig,
     objects: &[RingBufferObject],
+    veth_plan: Option<&VethPlan>,
 ) -> Result<i32, ProbeError> {
     let planned = plan(args, explicit, file, objects)?;
     let ring_total = validate_ports(&planned)?;
+    let max_snaplen = planned
+        .iter()
+        .map(|port| port.config.snaplen)
+        .max()
+        .unwrap_or(0);
     let max_file_total = planned.iter().fold(0u64, |total, port| {
         total.saturating_add(port.config.max_file_size)
     });
@@ -75,7 +82,7 @@ pub(super) fn run(
     if args.check_config {
         for port in &planned {
             check_config_paths(&port.config)?;
-            print_check_ok(&port.config);
+            print_check_ok(&port.config, veth_plan);
         }
         println!(
             "config_ok ports={} mode=multi ring_buffer_bytes_total={ring_total} \
@@ -128,18 +135,34 @@ pub(super) fn run(
         })
         .collect();
 
+    let mut veth_runtime: Option<veth::VethRuntime> = None;
+    let mut veth_handle: Option<VethHandle> = None;
+
     if !ready.is_empty() {
+        // One aggregate veth per engine for the whole process, shared by every
+        // port worker. A per-engine failure is isolated inside `veth::start`.
+        let (runtime, handle) = veth::start(veth_plan, max_snaplen);
+        veth_runtime = runtime;
+        veth_handle = handle;
+
         let active = Arc::new(AtomicUsize::new(ready.len()));
         let (outcomes, monitor_panicked) = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for port in ready {
                 let iface = port.config.iface.clone();
                 let guard = ActiveGuard(Arc::clone(&active));
+                let veth = veth_handle.clone();
                 handles.push((
                     iface,
                     scope.spawn(move || {
                         let _guard = guard;
-                        run_session(&port.config, &port.object, port.ifindex, port.reserve_bytes)
+                        run_session(
+                            &port.config,
+                            &port.object,
+                            port.ifindex,
+                            port.reserve_bytes,
+                            veth,
+                        )
                     }),
                 ));
             }
@@ -188,11 +211,24 @@ pub(super) fn run(
         }
     }
 
+    // Every port worker has finished, so the queues are final. Drop the
+    // process-wide handle first, then let the sender threads drain and stop.
+    drop(veth_handle.take());
+    let veth_report = veth_runtime.take().map(veth::VethRuntime::shutdown);
+    let veth_failed = veth_report.as_ref().is_some_and(|report| report.failed());
+    if let Some(report) = &veth_report {
+        report.print();
+        if veth_failed {
+            codes.push(4);
+        }
+    }
+
     let exit_code = combine_exit_codes(&codes);
     println!(
         "capture_aggregate ports={total_ports} started={started} failed={failed} \
-         ring_buffer_bytes_total={ring_total} max_file_bytes_total={max_file_total} \
+         veth_failed={} ring_buffer_bytes_total={ring_total} max_file_bytes_total={max_file_total} \
          duration_seconds={} exit_code={exit_code}",
+        u8::from(veth_failed),
         start.elapsed().as_secs()
     );
     Ok(exit_code)
@@ -220,6 +256,7 @@ fn plan(
     for (index, port) in ports.iter().enumerate() {
         let synthetic = FileConfig {
             capture: None,
+            veth: None,
             iface: Some(port.iface.clone()),
             output: Some(port.output.clone()),
             snaplen: port.snaplen.or(file.snaplen),

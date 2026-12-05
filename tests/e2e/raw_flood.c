@@ -7,7 +7,12 @@
  * sustained load while SIGINT/SIGTERM, `--duration` and the stats interval are
  * exercised. It is never shipped and never part of the probe.
  *
- * Usage: raw_flood IFACE SRC_MAC DST_MAC FRAME_LEN SECONDS
+ * Usage: raw_flood IFACE SRC_MAC DST_MAC FRAME_LEN SECONDS [RATE_PPS]
+ *
+ * RATE_PPS is optional. When it is positive the sender paces frames with an
+ * absolute CLOCK_MONOTONIC schedule (for example 81000 pps ≈ 1 Gbit/s with
+ * 1500-byte frames). When omitted or zero the loop sends as fast as the
+ * socket accepts.
  *
  * Frames use ethertype 0x88B5 (non-IP) with a fixed marker, so a configured
  * userspace filter rejects them and the test does not fill the output file.
@@ -63,10 +68,27 @@ static double monotonic_seconds(void)
     return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
 }
 
+static uint64_t monotonic_nanoseconds(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+}
+
+static void sleep_until_ns(uint64_t target_ns)
+{
+    struct timespec target;
+    target.tv_sec = (time_t)(target_ns / 1000000000ULL);
+    target.tv_nsec = (long)(target_ns % 1000000000ULL);
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &target, NULL) == EINTR) {
+    }
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 6) {
-        fprintf(stderr, "usage: %s IFACE SRC_MAC DST_MAC FRAME_LEN SECONDS\n",
+    if (argc != 6 && argc != 7) {
+        fprintf(stderr,
+                "usage: %s IFACE SRC_MAC DST_MAC FRAME_LEN SECONDS [RATE_PPS]\n",
                 argv[0]);
         return 2;
     }
@@ -76,6 +98,7 @@ int main(int argc, char **argv)
     unsigned char destination[6];
     int frame_len = atoi(argv[4]);
     double seconds = atof(argv[5]);
+    double rate_pps = (argc == 7) ? atof(argv[6]) : 0.0;
 
     if (parse_mac(argv[2], source) != 0 || parse_mac(argv[3], destination) != 0) {
         fprintf(stderr, "raw_flood: invalid MAC address\n");
@@ -87,6 +110,10 @@ int main(int argc, char **argv)
     }
     if (seconds <= 0) {
         fprintf(stderr, "raw_flood: SECONDS must be positive\n");
+        return 2;
+    }
+    if (rate_pps < 0) {
+        fprintf(stderr, "raw_flood: RATE_PPS must not be negative\n");
         return 2;
     }
 
@@ -126,6 +153,9 @@ int main(int argc, char **argv)
     sigaction(SIGINT, &action, NULL);
 
     const double deadline = monotonic_seconds() + seconds;
+    const uint64_t schedule_base_ns = monotonic_nanoseconds();
+    const uint64_t interval_ns =
+        (rate_pps > 0) ? (uint64_t)(1000000000.0 / rate_pps + 0.5) : 0;
     uint64_t sent = 0;
     uint64_t send_errors = 0;
 
@@ -135,6 +165,8 @@ int main(int argc, char **argv)
         if (written < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
                 ++send_errors;
+                if (monotonic_seconds() >= deadline)
+                    break;
                 continue;
             }
             fprintf(stderr, "raw_flood: sendto: %s\n", strerror(errno));
@@ -142,13 +174,16 @@ int main(int argc, char **argv)
             return 1;
         }
         ++sent;
+        if (interval_ns > 0 && !stop_requested) {
+            sleep_until_ns(schedule_base_ns + (sent + 1) * interval_ns);
+        }
         if ((sent & 0x3fff) == 0 && monotonic_seconds() >= deadline)
             break;
     }
 
-    printf("raw_flood sent=%llu send_errors=%llu iface=%s frame_len=%d\n",
+    printf("raw_flood sent=%llu send_errors=%llu iface=%s frame_len=%d rate_pps=%.1f\n",
            (unsigned long long)sent, (unsigned long long)send_errors, iface,
-           frame_len);
+           frame_len, rate_pps);
     close(sock);
     return 0;
 }

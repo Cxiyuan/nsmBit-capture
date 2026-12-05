@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::limits::{self, MAX_FILE_SIZE_BYTES_DEFAULT};
+use super::veth::VethFileConfig;
 use crate::error::{usage, ProbeError};
 use crate::model::{RING_BUFFER_BYTES_MAX, STAGE1_RING_BUFFER_BYTES};
 
@@ -32,6 +33,13 @@ pub struct FileConfig {
     /// `reserve_size`, `ring_buffer`, `stats_interval`) stay at the top level
     /// and act as defaults for every port.
     pub capture: Option<Vec<CapturePort>>,
+    /// Stage-4 veth delivery to the analysis engines (optional).
+    ///
+    /// When present and enabled, the top-level `filter` key and per-port
+    /// `[[capture]].filter` are rejected: the symmetric `[veth.symmetric]` rule
+    /// is a single filter shared by the engine copies and (by default) the
+    /// pcapng archive.
+    pub veth: Option<VethFileConfig>,
     /// Mirror/SPAN interface, for example `"ens192"`.
     pub iface: Option<String>,
     /// Output pcapng path, for example `"/var/tmp/mirror.pcapng"`.

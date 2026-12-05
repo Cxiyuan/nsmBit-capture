@@ -7,6 +7,8 @@ still reached the peer" an independent observation from the probe's pcapng.
 """
 
 import argparse
+import errno
+import hashlib
 import json
 import os
 import socket
@@ -18,6 +20,8 @@ MARKER = b"NSMB"
 MARKED_MARKER = b"NSMBT"
 ETH_P_ALL = 0x0003
 ETH_P_8021Q = 0x8100
+SOL_PACKET = getattr(socket, "SOL_PACKET", 263)
+PACKET_AUXDATA = getattr(socket, "PACKET_AUXDATA", 8)
 
 
 def write_json(path, payload):
@@ -313,6 +317,216 @@ def recv_marked(args):
     return 1
 
 
+def vlan_auxdata(ancdata):
+    """Return (tci, tpid) when the kernel moved a VLAN tag into auxdata.
+
+    AF_PACKET taps after the receive path has untagged a VLAN frame; the tag is
+    supplied as PACKET_AUXDATA metadata (`struct tpacket_auxdata`). A
+    VLAN-aware engine reconstructs the original frame from this metadata. None
+    means no tag was present (or the tag stayed in the data).
+    """
+    for level, kind, data in ancdata:
+        if level != SOL_PACKET or kind != PACKET_AUXDATA or len(data) < 20:
+            continue
+        # tp_status, tp_len, tp_snaplen, tp_mac, tp_net, tp_vlan_tci,
+        # tp_vlan_tpid
+        _status, _length, _snaplen, _mac, _net, tci, tpid = struct.unpack(
+            "IIIHHHH", data[:20]
+        )
+        if tpid != 0 or tci != 0:
+            return tci, (tpid or ETH_P_8021Q)
+    return None
+
+
+def kernel_timestamp_ns(ancdata):
+    """Return the SO_TIMESTAMPNS/SCM_TIMESTAMPNS value from recvmsg ancdata.
+
+    The kernel timestamp is recorded in the receiving kernel with
+    CLOCK_REALTIME, which is the same clock the pcapng writer converts the XDP
+    monotonic T0 to. ``None`` means the ancillary data was absent.
+    """
+    types = {getattr(socket, "SCM_TIMESTAMPNS", 35), 35}
+    for level, kind, data in ancdata:
+        if level != socket.SOL_SOCKET or kind not in types or len(data) < 16:
+            continue
+        seconds, nanoseconds = struct.unpack("qq", data[:16])
+        return seconds * 1_000_000_000 + nanoseconds
+    return None
+
+
+def receive_stream(args):
+    """Receive exactly ``--count`` frames and record content plus arrival time.
+
+    Intended for the aggregate engine veths: the receiver runs in an isolated
+    network namespace with no IP addresses, so every non-outgoing frame is the
+    product's copy. Each frame is written to ``--frames-out`` as a 4-byte
+    big-endian length followed by the bytes, and a JSON record with length,
+    SHA-256 and a kernel (or userspace) arrival timestamp is written to
+    ``--out``. ``--allow-timeout`` lets fault-isolation tests stop at a
+    deadline instead of expecting every frame (the other engine is asserted
+    separately). ``--require-kernel-timestamp`` turns a missing
+    SO_TIMESTAMPNS/SCM_TIMESTAMPNS value into a hard failure instead of a
+    userspace fallback (P3-9).
+    """
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    force_socket_buffer(sock, "SO_RCVBUFFORCE", 33, 64 * 1024 * 1024)
+    sock.bind((args.iface, 0))
+    sock.settimeout(1.0)
+
+    timestamp_mode = "userspace-time-ns"
+    timestamp_constant = getattr(socket, "SO_TIMESTAMPNS", 35)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, timestamp_constant, 1)
+        timestamp_mode = "kernel-realtime-ns"
+    except OSError as error:
+        if args.require_kernel_timestamp:
+            print(
+                "recv-stream FAILED: kernel SO_TIMESTAMPNS is unavailable "
+                "({}); a userspace fallback is not accepted (P3-9)".format(
+                    error),
+                file=sys.stderr,
+            )
+            sock.close()
+            return 1
+    auxdata_enabled = False
+    try:
+        sock.setsockopt(SOL_PACKET, PACKET_AUXDATA, 1)
+        auxdata_enabled = True
+    except OSError:
+        pass
+
+    frames_handle = None
+    if args.frames_out:
+        descriptor = os.open(
+            args.frames_out,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            0o600,
+        )
+        frames_handle = os.fdopen(descriptor, "wb")
+        os.fchmod(frames_handle.fileno(), 0o600)
+
+    records = []
+    other_packet_type = 0
+    kernel_timestamp_missing = False
+    deadline = time.monotonic() + args.timeout
+    write_json(
+        args.ready_file,
+        {
+            "pid": os.getpid(),
+            "iface": args.iface,
+            "timestamp_mode": timestamp_mode,
+        },
+    )
+
+    try:
+        while len(records) < args.count and time.monotonic() < deadline:
+            ancdata = []
+            try:
+                if timestamp_mode.startswith("kernel"):
+                    frame, ancdata, _flags, address = sock.recvmsg(
+                        65535,
+                        socket.CMSG_SPACE(16) + socket.CMSG_SPACE(20),
+                    )
+                    arrival = kernel_timestamp_ns(ancdata)
+                    if arrival is None:
+                        if args.require_kernel_timestamp:
+                            kernel_timestamp_missing = True
+                            break
+                        arrival = time.time_ns()
+                        timestamp_mode = "userspace-time-ns"
+                else:
+                    if args.require_kernel_timestamp:
+                        kernel_timestamp_missing = True
+                        break
+                    frame, address = sock.recvfrom(65535)
+                    arrival = time.time_ns()
+            except socket.timeout:
+                continue
+            except OSError as error:
+                # The fault-isolation scenario deliberately removes the veth
+                # (and its peer) while this receiver is bound. That is an
+                # expected end condition, not a hidden test pass: the JSON
+                # still records how many copies arrived before removal.
+                if error.errno in (
+                    errno.ENETDOWN, errno.ENODEV, errno.ENXIO, errno.EBADF,
+                ):
+                    break
+                raise
+
+            if address[2] == socket.PACKET_OUTGOING:
+                other_packet_type += 1
+                continue
+
+            vlan = vlan_auxdata(ancdata) if auxdata_enabled and ancdata else None
+            if vlan is not None and len(frame) >= 12:
+                tci, tpid = vlan
+                # Reconstruct the tag the receive path moved into metadata so
+                # the recorded frame is byte-identical to the product's veth
+                # payload (Ethernet + tag + rest).
+                frame = frame[:12] + struct.pack(">HH", tpid, tci) + frame[12:]
+
+            digest = hashlib.sha256(frame).hexdigest()
+            records.append(
+                {
+                    "index": len(records),
+                    "length": len(frame),
+                    "sha256": digest,
+                    "arrival_ns": arrival,
+                    "packet_type": address[2],
+                    "vlan_restored": vlan is not None,
+                }
+            )
+            if frames_handle is not None:
+                frames_handle.write(struct.pack(">I", len(frame)))
+                frames_handle.write(frame)
+    finally:
+        if frames_handle is not None:
+            frames_handle.close()
+        sock.close()
+
+    complete = len(records) == args.count
+    result = {
+        "iface": args.iface,
+        "expected": args.count,
+        "received": len(records),
+        "complete": complete,
+        "timed_out": not complete,
+        "timestamp_mode": timestamp_mode,
+        "outgoing_ignored": other_packet_type,
+        "frames": records,
+    }
+    write_json(args.out, result)
+
+    if kernel_timestamp_missing:
+        print(
+            "recv-stream FAILED: SCM_TIMESTAMPNS ancillary data is missing; a "
+            "userspace fallback is not accepted for T1-T0 (P3-9)",
+            file=sys.stderr,
+        )
+        return 1
+    if complete:
+        print(
+            "recv-stream received={} expected={} timestamp_mode={}".format(
+                len(records), args.count, timestamp_mode
+            )
+        )
+        return 0
+    if args.allow_timeout:
+        print(
+            "recv-stream received={} expected={} timed_out=yes "
+            "allow_timeout=yes timestamp_mode={}".format(
+                len(records), args.count, timestamp_mode
+            )
+        )
+        return 0
+    print(
+        "recv-stream FAILED received={} expected={} timestamp_mode={}".format(
+            len(records), args.count, timestamp_mode
+        )
+    )
+    return 1
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="nsmBit e2e traffic helper")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -363,6 +577,19 @@ def build_parser():
     marked_recv.add_argument("--out", required=True)
     marked_recv.add_argument("--ready-file", required=True)
     marked_recv.set_defaults(func=recv_marked)
+
+    stream_recv = subparsers.add_parser("recv-stream")
+    stream_recv.add_argument("--iface", required=True)
+    stream_recv.add_argument("--count", type=int, required=True)
+    stream_recv.add_argument("--timeout", type=float, required=True)
+    stream_recv.add_argument("--out", required=True)
+    stream_recv.add_argument("--frames-out")
+    stream_recv.add_argument("--ready-file", required=True)
+    stream_recv.add_argument("--allow-timeout", action="store_true")
+    stream_recv.add_argument(
+        "--require-kernel-timestamp", action="store_true",
+        help="fail instead of falling back to userspace times (P3-9)")
+    stream_recv.set_defaults(func=receive_stream)
 
     return parser
 

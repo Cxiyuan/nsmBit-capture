@@ -65,6 +65,71 @@ stats = false
 stats_interval = 5
 
 # ---------------------------------------------------------------------------
+# Stage 4: real-time delivery to the analysis engines (optional)
+#
+# When enabled, every captured frame that matches the symmetric rule is copied
+# to one aggregate veth per engine. The symmetric rule is evaluated inside the
+# XDP program (LPM tries for `nets`, port/protocol bitmaps); userspace only
+# reads the record's match bit and enqueues the engine copies, so there is no
+# second userspace filter that could drift. The veths are created by the
+# container orchestrator / operator; nsmbit only opens their host end and never
+# creates, deletes or reconfigures them. The host end must have an MTU that can
+# carry `snaplen` (for 9000-byte jumbo frames: `ip link set dev <veth> mtu 9000`).
+#
+# The engine receives the original Ethernet frame, including VLAN/QinQ tags,
+# with no custom metadata; T0 is only in the pcapng archive. A malformed or
+# non-IP frame is counted and, by default, not sent; a frame truncated by
+# snaplen is forwarded and counted so a flow is never silently dropped.
+#
+# The symmetric rule (stateless; both directions match):
+#   (src_ip in nets OR dst_ip in nets)
+#   AND (src_port in ports OR dst_port in ports)
+#   AND (proto in protos, when configured)
+# Multiple values of one field are OR-ed, different fields are AND-ed.
+#
+# When [veth] is enabled, the top-level `filter` key and per-port
+# `[[capture]].filter` must not be set: the veth rule is the one filter shared
+# by the engine copies and (by default) the pcapng archive.
+#
+# The default engine names are (Linux interface names are limited to 15
+# characters, so keep custom names short):
+#   engine-zeek      -> nsmbit-zeek
+#   engine-suricata  -> nsmbit-suricata
+# Use [[veth.engine]] to override them or to disable one engine path.
+# ---------------------------------------------------------------------------
+#
+# [veth]
+# enabled = true
+# # "symmetric" (default) or "all".
+# filter = "symmetric"
+# # "veth" (default: same as the engine copies) or "all" (full archive; more
+# # disk and CPU, but the XDP ring path is never dropped by the veth filter).
+# archive_filter = "veth"
+# # Bounded queue per engine, in frames (16..=1000000; default 4096). A full
+# # queue is counted as queue_dropped and never blocks capture.
+# queue_depth = 4096
+# # Refuse an engine path whose veth MTU cannot carry snaplen (default true).
+# mtu_check = true
+# # Non-IP frames (ARP/LLDP/...): "drop" (default, counted) or "pass".
+# non_ip = "drop"
+# # Malformed L2/VLAN/IP header: "drop" (default, counted) or "pass".
+# parse_failure = "drop"
+#
+# [veth.symmetric]
+# nets = ["10.0.0.0/8", "192.168.0.0/16"]
+# ports = [80, 443, 53]
+# # Optional; names tcp/udp/icmp/icmpv6 or IP protocol numbers.
+# protos = ["tcp", "udp"]
+#
+# [[veth.engine]]
+# name = "engine-zeek"
+# iface = "nsmbit-zeek"
+#
+# [[veth.engine]]
+# name = "engine-suricata"
+# iface = "nsmbit-suricata"
+
+# ---------------------------------------------------------------------------
 # Multi-port capture (optional)
 #
 # Replace the single-port `iface`/`output`/`filter`/`stats`/`stats_path` keys

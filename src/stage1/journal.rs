@@ -91,6 +91,17 @@ impl StatsJournal {
         elapsed_seconds: u64,
         shutdown_drops: u64,
     ) -> Result<(), ProbeError> {
+        self.stats_with_veth(stats, elapsed_seconds, shutdown_drops, None)
+    }
+
+    /// Periodic `stats` event with the process-wide veth snapshot (stage 4).
+    pub fn stats_with_veth(
+        &mut self,
+        stats: &CaptureStats,
+        elapsed_seconds: u64,
+        shutdown_drops: u64,
+        veth: Option<&Value>,
+    ) -> Result<(), ProbeError> {
         self.emit(&json!({
             "event": "stats",
             "schema_version": SCHEMA_VERSION,
@@ -103,6 +114,7 @@ impl StatsJournal {
                 "drops": stats.drops,
                 "shutdown_drops": shutdown_drops,
             },
+            "veth": veth,
         }))
     }
 
@@ -124,6 +136,18 @@ impl StatsJournal {
         exit_reason: &str,
         shutdown_drops: u64,
     ) -> Result<(), ProbeError> {
+        self.stop_with_veth(stats, duration_seconds, exit_reason, shutdown_drops, None)
+    }
+
+    /// Final `stop` event with the process-wide veth snapshot (stage 4).
+    pub fn stop_with_veth(
+        &mut self,
+        stats: &CaptureStats,
+        duration_seconds: u64,
+        exit_reason: &str,
+        shutdown_drops: u64,
+        veth: Option<&Value>,
+    ) -> Result<(), ProbeError> {
         self.emit(&json!({
             "event": "stop",
             "schema_version": SCHEMA_VERSION,
@@ -137,6 +161,7 @@ impl StatsJournal {
                 "shutdown_drops": shutdown_drops,
             },
             "exit_reason": exit_reason,
+            "veth": veth,
         }))
     }
 

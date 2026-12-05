@@ -114,6 +114,26 @@ def parse_blocks_prefix(data):
     return blocks, truncated
 
 
+def parse_idb_options(body, offset):
+    """Parse the pcapng option list that follows the fixed IDB fields.
+
+    Code 0 (opt_endofopt) terminates the list. Every option value is padded to
+    a 4-byte boundary, so a malformed length would make the offsets drift; the
+    caller rejects such a block instead of guessing.
+    """
+    options = {}
+    while offset + 4 <= len(body):
+        code, length = struct.unpack_from("<HH", body, offset)
+        offset += 4
+        if code == 0:
+            break
+        if offset + length > len(body):
+            raise PcapNgError("interface description option overruns the block")
+        options[code] = body[offset : offset + length]
+        offset += (length + 3) & ~3
+    return options
+
+
 def info_from_blocks(blocks):
     result = {"has_shb": False, "interfaces": [], "packets": []}
 
@@ -131,8 +151,21 @@ def info_from_blocks(blocks):
             if len(body) < 8:
                 raise PcapNgError("interface description block is truncated")
             link_type, _reserved, snaplen = struct.unpack_from("<HHI", body, 0)
+            options = parse_idb_options(body, 8)
+            tsresol = None
+            if 9 in options and options[9]:
+                raw = options[9][0]
+                if raw & 0x80:
+                    tsresol = ("negative-power-of-two", raw & 0x7F)
+                else:
+                    tsresol = ("power-of-ten", raw)
             result["interfaces"].append(
-                {"link_type": link_type, "snaplen": snaplen}
+                {
+                    "link_type": link_type,
+                    "snaplen": snaplen,
+                    "if_name": options.get(2, b"").decode("utf-8", "replace"),
+                    "if_tsresol": tsresol,
+                }
             )
         elif block_type == EPB:
             if len(body) < 20:

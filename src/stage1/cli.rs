@@ -67,6 +67,26 @@ MULTI-INTERFACE
   CPU to two cores; crossing a hard limit stops all ports safely with a
   non-zero exit code.
 
+VETH DELIVERY (config file only)
+  An optional [veth] table copies filtered frames to one aggregate veth per
+  analysis engine (engine-zeek and engine-suricata by default). The veths are
+  created by the orchestrator/operator; nsmbit only uses their host end. The
+  default [veth.symmetric] rule is bidirectional and stateless:
+    (src_ip in nets OR dst_ip in nets)
+    AND (src_port in ports OR dst_port in ports)
+    AND (proto in protos, if configured)
+  The rule is compiled into the XDP program (LPM tries plus port/protocol
+  bitmaps); the ring record carries the match bit, and userspace only enqueues
+  the engine copies. There is no second userspace packet filter.
+  Non-IP and malformed frames are counted and not sent by default; use
+  non_ip = \"pass\" / parse_failure = \"pass\" to forward them. Frames truncated
+  by snaplen are forwarded and counted. archive_filter = \"veth\" (default)
+  keeps the pcapng archive aligned with the engine copies; \"all\" archives
+  everything. --filter and [[capture]].filter cannot be combined with [veth].
+  See nsmbit.toml.example for the full schema. A missing veth, insufficient
+  MTU, lost permission or full send queue disables/counts that engine path
+  without blocking capture; failures are reported and produce exit code 4.
+
 STOP ACCOUNTING
   On SIGINT/SIGTERM or a configured limit, nsmbit drains the ring for at most
   250ms. Any records still queued after that are counted as stats.shutdown_drops
