@@ -759,6 +759,35 @@ def start_capture(socket_path):
     return payload
 
 
+def wait_worker_stable(socket_path, worker_pid, seconds=2.0):
+    """Assert the daemon-managed worker stays alive after `start` returns.
+
+    The daemon spawns the worker from the short-lived API connection thread.
+    If the worker's parent-death signal is tied to that thread instead of the
+    daemon process, it receives SIGTERM as soon as the HTTP response is written.
+    Every later reload then fails with a closed control channel, and capture
+    stops after the first frame. This check makes that failure explicit instead
+    of surfacing as a mysterious stats timeout.
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        current = status(socket_path)
+        check(
+            current["state"] == "running",
+            "capture worker did not stay running after start: state={} last_error={!r} "
+            "worker_pid={}".format(
+                current["state"], current["last_error"], current["worker_pid"]
+            ),
+        )
+        check(
+            current["worker_pid"] == worker_pid,
+            "worker pid changed after start: {} -> {}".format(
+                worker_pid, current["worker_pid"]
+            ),
+        )
+        time.sleep(0.1)
+
+
 def stop_capture(socket_path):
     status, payload = api_json(socket_path, "POST", API + "/capture/stop")
     check(
@@ -812,7 +841,17 @@ def wait_packet_count(stats_path, minimum, timeout=20):
             return False
         return event["stats"]["packets"] >= minimum
 
-    wait_until(reached, timeout, "stats packets >= {}".format(minimum), interval=0.1)
+    try:
+        wait_until(reached, timeout, "stats packets >= {}".format(minimum), interval=0.1)
+    except Failure:
+        size = os.path.getsize(stats_path) if os.path.exists(stats_path) else "missing"
+        print(
+            "stats diagnosis: path={} size={} content={!r}".format(
+                stats_path, size, read_text(stats_path)[:2000]
+            ),
+            flush=True,
+        )
+        raise
 
 
 def wait_newer_stats_event(stats_path, previous_elapsed, timeout=20):
@@ -1058,6 +1097,7 @@ def scenario_api_lifecycle(context):
         first_session = session_paths(started)
         check(started["worker_pid"] is not None, "running status has no worker pid")
         worker_pid = started["worker_pid"]
+        wait_worker_stable(daemon.socket_path, worker_pid)
 
         status_code, payload = api_json(daemon.socket_path, "POST", API + "/capture/start")
         check_error_response(status_code, payload, 409, "state_conflict")
@@ -1103,6 +1143,7 @@ def scenario_api_lifecycle(context):
             recovered["session_id"] != first_session["session_id"],
             "recovery reused the crashed session id",
         )
+        wait_worker_stable(daemon.socket_path, recovered["worker_pid"])
         stopped = stop_capture(daemon.socket_path)
         assert_finished_session(stopped["session"]["meta"], stopped["session"]["stats"])
         status_code, payload = api_json(daemon.socket_path, "POST", API + "/capture/stop")
@@ -1112,6 +1153,7 @@ def scenario_api_lifecycle(context):
         # an error and must not SIGKILL it. After SIGCONT it finalises cleanly.
         timeout_started = start_capture(daemon.socket_path)
         timeout_worker = timeout_started["worker_pid"]
+        wait_worker_stable(daemon.socket_path, timeout_worker)
         os.kill(timeout_worker, signal.SIGSTOP)
         status_code, payload = api_json(
             daemon.socket_path, "POST", API + "/capture/stop", timeout=20
@@ -1182,6 +1224,7 @@ def scenario_api_lifecycle(context):
         # Restart from idle creates a new session.
         restarted = api_json(daemon.socket_path, "POST", API + "/capture/restart")[1]
         check(restarted["state"] == "running", "restart did not start capture")
+        wait_worker_stable(daemon.socket_path, restarted["worker_pid"])
         check(
             restarted["session_id"] != timeout_started["session_id"],
             "restart reused the previous session id",
@@ -1194,6 +1237,49 @@ def scenario_api_lifecycle(context):
             "single_instance": "refused",
             "restart_session": restarted["session_id"],
         }
+    finally:
+        daemon.stop()
+        topology.destroy()
+
+
+def scenario_worker_lifetime(context):
+    """The daemon-managed worker must survive the start API response.
+
+    `nsm-capd` spawns the worker from the API connection thread. If the
+    worker's parent-death signal follows that thread, it dies with SIGTERM as
+    soon as the response is written, taking the capture session with it. This
+    is the minimal reproduction, independent of reloads and sessions.
+    """
+    topology = VethTopology(context, "w1", mtu=9000)
+    topology.create()
+    config = context.scratch_path("worker-lifetime.toml")
+    output = context.scratch_path("worker-lifetime.pcapng")
+    write_private_text(
+        config,
+        base_config(
+            topology.host_if,
+            output,
+            filter_expression="port=40000",
+            stats_path=context.scratch_path("worker-lifetime.custom.stats.jsonl"),
+        ),
+    )
+    daemon = Daemon(context, "worker-lifetime", config)
+    daemon.start()
+    try:
+        daemon.wait_ready()
+        started = start_capture(daemon.socket_path)
+        wait_worker_stable(daemon.socket_path, started["worker_pid"], seconds=3.0)
+        # A frame captured after the observation window proves the worker is
+        # still servicing the ring, not merely reported as running.
+        send_frame(
+            topology,
+            context.scratch_path("w1.frame"),
+            udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]),
+        )
+        wait_packet_count(started["session"]["stats"], 1)
+        stopped = stop_capture(daemon.socket_path)
+        assert_finished_session(stopped["session"]["meta"], stopped["session"]["stats"])
+        return {"worker_pid": started["worker_pid"], "session": stopped["session_id"]}
     finally:
         daemon.stop()
         topology.destroy()
@@ -1226,6 +1312,7 @@ def scenario_config_edit(context):
         started = start_capture(daemon.socket_path)
         worker_pid = started["worker_pid"]
         session_id = started["session_id"]
+        wait_worker_stable(daemon.socket_path, worker_pid)
 
         # Valid hot PUT: atomic 0600 replacement, capture continues.
         hot_text = base_config(
@@ -1253,6 +1340,7 @@ def scenario_config_edit(context):
         after_hot = status(daemon.socket_path)
         check(after_hot["worker_pid"] == worker_pid, "valid PUT restarted the worker")
         check(after_hot["session_id"] == session_id, "valid PUT changed the session")
+        print("config-edit after valid PUT: {}".format(json.dumps(after_hot)), flush=True)
 
         # Invalid TOML and invalid values: 400, file/runtime untouched.
         before_hash = sha256_text(read_text(config))
@@ -1284,6 +1372,12 @@ def scenario_config_edit(context):
         os.rename(real_config, config)
 
         # Restart-only field: 422, file persisted, worker keeps the old value.
+        print(
+            "config-edit before restart PUT: {}".format(
+                json.dumps(status(daemon.socket_path))
+            ),
+            flush=True,
+        )
         restart_text = base_config(
             topology.host_if,
             output,
@@ -1306,6 +1400,7 @@ def scenario_config_edit(context):
 
         restarted = api_json(daemon.socket_path, "POST", API + "/capture/restart")[1]
         new_session = session_paths(restarted)
+        wait_worker_stable(daemon.socket_path, restarted["worker_pid"])
         new_meta = read_json(new_session["meta"])
         check(new_meta["snaplen"] == 2000, "restart did not apply snaplen=2000: {}".format(new_meta["snaplen"]))
         check(
@@ -1356,7 +1451,14 @@ def scenario_hot_userspace(context):
         started = start_capture(daemon.socket_path)
         worker_pid = started["worker_pid"]
         session_id = started["session_id"]
+        wait_worker_stable(daemon.socket_path, worker_pid)
         session_stats = session_paths(started)["stats"]
+        print(
+            "hot-userspace config={!r} session={} stats={}".format(
+                read_text(config), session_id, session_stats
+            ),
+            flush=True,
+        )
 
         send_frame(topology, context.scratch_path("h1-40000-a.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
         send_frame(topology, context.scratch_path("h1-40001-a.frame"), udp_frame(50000, 40001, [10, 10, 1, 2], [10, 10, 1, 3]))
@@ -1451,6 +1553,7 @@ def scenario_hot_veth(context):
         started = start_capture(daemon.socket_path)
         worker_pid = started["worker_pid"]
         session_id = started["session_id"]
+        wait_worker_stable(daemon.socket_path, worker_pid)
 
         def phase(tag, expected_count, frames):
             frames_path = context.art("{}.frames.bin".format(tag))
@@ -1670,6 +1773,7 @@ def scenario_restart_sessions(context):
         started = start_capture(daemon.socket_path)
         first = session_paths(started)
         first_id = first["session_id"]
+        wait_worker_stable(daemon.socket_path, started["worker_pid"])
         check(first_id in first["output"], "session id is not in the output name: {}".format(first))
         check(
             first["output"].endswith("restart.{}.pcapng".format(first_id)),
@@ -1691,11 +1795,11 @@ def scenario_restart_sessions(context):
 
         send_frame(topology, context.scratch_path("r1-a.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
         wait_packet_count(first["stats"], 1)
-        first_output_hash = sha256_file(first["output"])
 
         second = api_json(daemon.socket_path, "POST", API + "/capture/restart")[1]
         second_session = session_paths(second)
         second_id = second_session["session_id"]
+        wait_worker_stable(daemon.socket_path, second["worker_pid"])
         check(second_id != first_id, "restart reused the session id")
         check(
             second_session["output"] != first["output"],
@@ -1708,14 +1812,17 @@ def scenario_restart_sessions(context):
         check(first_meta["status"] == "finished", "old meta was not finalised on restart")
         first_events = read_jsonl(first["stats"])
         check(first_events[-1]["event"] == "stop", "old stats has no stop event")
-        check(
-            sha256_file(first["output"]) == first_output_hash,
-            "restart modified the finished pcapng",
-        )
+        # Hash the old file only after restart finalised it, then prove the new
+        # session does not touch those bytes again.
+        first_output_hash = sha256_file(first["output"])
 
         send_frame(topology, context.scratch_path("r1-b.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
         wait_packet_count(second_session["stats"], 1)
         stopped = stop_capture(daemon.socket_path)
+        check(
+            sha256_file(first["output"]) == first_output_hash,
+            "the new session modified the finished pcapng",
+        )
         second_meta = assert_finished_session(stopped["session"]["meta"], stopped["session"]["stats"])
         check(second_meta["session_id"] == second_id, "new meta session id differs")
         check(
@@ -1810,8 +1917,8 @@ def scenario_compat_alias(context):
             check(meta["status"] == "finished", "{} capture did not finish cleanly".format(label))
             check(meta["files"]["pcapng"] == output, "{} capture changed the output path".format(label))
             check(
-                "nsmbit" in result.stdout or "nsm-cap" in result.stdout,
-                "{} capture startup line does not name the component".format(label),
+                "capture_complete" in result.stdout,
+                "{} capture did not report a normal shutdown: {}".format(label, result.stdout),
             )
         return {"versions": ["nsm-cap", "nsmbit", "nsmbit-probe"], "foreground": "exact paths"}
     finally:
@@ -1842,6 +1949,7 @@ def scenario_multiport(context):
             ),
         )
         check(payload["state"] == "running", "multi-port start did not reach running: {}".format(payload))
+        wait_worker_stable(daemon.socket_path, payload["worker_pid"])
         stop_capture(daemon.socket_path)
         return {"multi_port": "started"}
     finally:
@@ -1866,6 +1974,7 @@ def scenario_stats_path(context):
         daemon.wait_ready()
         started = start_capture(daemon.socket_path)
         session = session_paths(started)
+        wait_worker_stable(daemon.socket_path, started["worker_pid"])
         send_frame(topology, context.scratch_path("s1.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
         wait_packet_count(session["stats"], 1)
         stopped = stop_capture(daemon.socket_path)
@@ -1891,6 +2000,7 @@ def scenario_stats_path(context):
 SCENARIOS = {
     "socket-permissions": scenario_socket_permissions,
     "api-lifecycle": scenario_api_lifecycle,
+    "worker-lifetime": scenario_worker_lifetime,
     "config-edit": scenario_config_edit,
     "hot-userspace": scenario_hot_userspace,
     "hot-veth": scenario_hot_veth,

@@ -116,9 +116,27 @@ fn legacy_spelling_keeps_its_meaning_and_fields() {
 #[test]
 fn ipv4_and_ipv6_cidr_match_and_reject_correctly() {
     let v4 = filter("ip=10.0.0.0/8,!dst_ip=192.168.0.0/16");
-    assert!(v4.matches(&ipv4_frame(PROTO_UDP, [10, 5, 6, 7], [203, 0, 113, 5], 1, 2)));
-    assert!(!v4.matches(&ipv4_frame(PROTO_UDP, [11, 5, 6, 7], [203, 0, 113, 5], 1, 2)));
-    assert!(!v4.matches(&ipv4_frame(PROTO_UDP, [10, 5, 6, 7], [192, 168, 1, 2], 1, 2)));
+    assert!(v4.matches(&ipv4_frame(
+        PROTO_UDP,
+        [10, 5, 6, 7],
+        [203, 0, 113, 5],
+        1,
+        2
+    )));
+    assert!(!v4.matches(&ipv4_frame(
+        PROTO_UDP,
+        [11, 5, 6, 7],
+        [203, 0, 113, 5],
+        1,
+        2
+    )));
+    assert!(!v4.matches(&ipv4_frame(
+        PROTO_UDP,
+        [10, 5, 6, 7],
+        [192, 168, 1, 2],
+        1,
+        2
+    )));
 
     let v6 = filter("src_ip=2001:db8::/32,dst_ip=2001:db8:1::/48");
     let inside = ipv6_frame(
@@ -144,17 +162,35 @@ fn port_ranges_are_inclusive_and_or_lists_are_supported() {
     let expression = filter("port=80|443|8000-8080");
     for port in [80, 443, 8000, 8080] {
         assert!(
-            expression.matches(&ipv4_frame(PROTO_UDP, [10, 0, 0, 2], [10, 0, 0, 1], 50000, port)),
+            expression.matches(&ipv4_frame(
+                PROTO_UDP,
+                [10, 0, 0, 2],
+                [10, 0, 0, 1],
+                50000,
+                port
+            )),
             "destination port {port} should match"
         );
         assert!(
-            expression.matches(&ipv4_frame(PROTO_TCP, [10, 0, 0, 2], [10, 0, 0, 1], port, 50000)),
+            expression.matches(&ipv4_frame(
+                PROTO_TCP,
+                [10, 0, 0, 2],
+                [10, 0, 0, 1],
+                port,
+                50000
+            )),
             "source port {port} should match"
         );
     }
     for port in [79, 81, 442, 444, 7999, 8081] {
         assert!(
-            !expression.matches(&ipv4_frame(PROTO_UDP, [10, 0, 0, 2], [10, 0, 0, 1], 50000, port)),
+            !expression.matches(&ipv4_frame(
+                PROTO_UDP,
+                [10, 0, 0, 2],
+                [10, 0, 0, 1],
+                50000,
+                port
+            )),
             "destination port {port} should not match"
         );
     }
@@ -166,9 +202,27 @@ fn port_ranges_are_inclusive_and_or_lists_are_supported() {
 #[test]
 fn negation_applies_to_the_whole_field() {
     let negated = filter("!src_ip=10.0.0.0/8|192.168.0.0/16");
-    assert!(!negated.matches(&ipv4_frame(PROTO_UDP, [10, 1, 2, 3], [203, 0, 113, 1], 1, 2)));
-    assert!(!negated.matches(&ipv4_frame(PROTO_UDP, [192, 168, 1, 1], [203, 0, 113, 1], 1, 2)));
-    assert!(negated.matches(&ipv4_frame(PROTO_UDP, [172, 16, 1, 1], [203, 0, 113, 1], 1, 2)));
+    assert!(!negated.matches(&ipv4_frame(
+        PROTO_UDP,
+        [10, 1, 2, 3],
+        [203, 0, 113, 1],
+        1,
+        2
+    )));
+    assert!(!negated.matches(&ipv4_frame(
+        PROTO_UDP,
+        [192, 168, 1, 1],
+        [203, 0, 113, 1],
+        1,
+        2
+    )));
+    assert!(negated.matches(&ipv4_frame(
+        PROTO_UDP,
+        [172, 16, 1, 1],
+        [203, 0, 113, 1],
+        1,
+        2
+    )));
     assert_eq!(negated.src_ip, None);
 }
 
@@ -213,7 +267,10 @@ fn non_ip_frames_never_match_even_a_purely_negated_filter() {
 fn structured_json_carries_the_full_rule() {
     let parsed = filter("proto=tcp|udp,ip=10.0.0.0/8,!port=80|443");
     let json = parsed.to_json();
-    assert_eq!(json["expression"], "proto=tcp|udp,ip=10.0.0.0/8,!port=80|443");
+    assert_eq!(
+        json["expression"],
+        "proto=tcp|udp,ip=10.0.0.0/8,!port=80|443"
+    );
     assert_eq!(json["proto"], serde_json::Value::Null);
     assert_eq!(json["port"], serde_json::Value::Null);
     let predicates = json["predicates"].as_array().expect("predicates array");

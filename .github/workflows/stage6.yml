@@ -123,6 +123,47 @@ jobs:
             artifacts/
             stage6-socket.log
 
+  stage6-worker-lifetime:
+    name: stage6-worker-lifetime (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # The worker must survive the start API response, still service the ring,
+      # and stop/finalise cleanly. A SIGTERM caused by a parent-death signal
+      # tied to the short-lived API thread fails here with an explicit message.
+      - name: Run worker lifetime check
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario worker-lifetime \
+            --os-label "ubuntu-24.04-worker-lifetime" 2>&1 | tee stage6-worker-lifetime.log
+
+      - name: Upload worker lifetime evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-worker-lifetime
+          artifacts-dir: artifacts
+          log-file: stage6-worker-lifetime.log
+          artifact-path: |
+            artifacts/
+            stage6-worker-lifetime.log
+
   stage6-api:
     name: stage6-api-lifecycle (ubuntu-24.04)
     runs-on: ubuntu-24.04
