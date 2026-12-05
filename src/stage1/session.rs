@@ -16,6 +16,7 @@
 //! half-written pcapng: the writer keeps a 0600 temporary sibling until the
 //! capture finishes cleanly.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -808,8 +809,12 @@ fn capture_loop(
     let mut last_timestamp_ns = i64::MIN;
     let mut last_health_check = Instant::now();
     let mut last_stats = Instant::now();
-    let mut file_limit_reached = false;
-    let mut write_error: Option<ProbeError> = None;
+    // `file_limit_reached` and `write_error` are set inside the record
+    // callback. They live in cells so the loop can also read them for the
+    // bounded shutdown drain while the callback's mutable borrow of the writer
+    // and counters is still live.
+    let file_limit_reached = Cell::new(false);
+    let mut write_error: RefCell<Option<ProbeError>> = RefCell::new(None);
 
     loop {
         let mut stop_reason = None;
@@ -833,7 +838,7 @@ fn capture_loop(
                 let captured_len = record.payload.len().min(config.snaplen as usize) as u32;
                 let next_size = writer.next_packet_bytes(captured_len);
                 if writer.written_bytes().saturating_add(next_size) > config.max_file_size {
-                    file_limit_reached = true;
+                    file_limit_reached.set(true);
                     return false;
                 }
 
@@ -846,7 +851,7 @@ fn capture_loop(
                 }
                 let original_len = record.orig_len.max(captured_len);
                 if let Err(error) = writer.write_packet(timestamp, original_len, record.payload) {
-                    write_error = Some(error);
+                    *write_error.borrow_mut() = Some(error);
                     return false;
                 }
 
@@ -858,7 +863,7 @@ fn capture_loop(
 
             backend.poll_batch(POLL_SLICE, CONTROL_CHECK_RECORDS, &mut callback)?;
 
-            if write_error.is_none() && !file_limit_reached {
+            if write_error.borrow().is_none() && !file_limit_reached.get() {
                 stop_reason = if stop_requested() {
                     Some(ExitReason::Signal)
                 } else if start.elapsed() >= config.duration {
@@ -878,8 +883,8 @@ fn capture_loop(
                 loop {
                     let processed = backend.drain_available(CONTROL_CHECK_RECORDS, &mut callback);
                     if processed == 0
-                        || write_error.is_some()
-                        || file_limit_reached
+                        || write_error.borrow().is_some()
+                        || file_limit_reached.get()
                         || Instant::now() >= deadline
                     {
                         break;
@@ -888,7 +893,7 @@ fn capture_loop(
             }
         }
 
-        if let Some(error) = write_error {
+        if let Some(error) = write_error.take() {
             // A failed write is usually ENOSPC; report it as disk_full when
             // the reserve line has actually been crossed.
             if let Ok(space) = limits::disk_space(output_parent(&config.output)) {
