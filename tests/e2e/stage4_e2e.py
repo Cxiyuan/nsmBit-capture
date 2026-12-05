@@ -1450,6 +1450,87 @@ def scenario_truncated_header(context):
         scenario.close()
 
 
+def scenario_no_l3_release(context):
+    """No `nets` configured: fragments without ports are released and counted."""
+    scenario = Scenario(context, "s4l")
+    tag = "s4l-no-l3"
+    try:
+        scenario.create_all()
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
+        payload = payload_for("NOL3A", 0)
+        ipv6_fragment = struct.pack(">BBHI", 17, 0, (1 << 3), 0x2222)
+        ipv6_nonfirst = ethernet_frame(
+            destination, source, 0x86DD,
+            ipv6_packet(OUT6_SRC, OUT6_DST, 44, ipv6_fragment + payload))
+        ipv4_nonfirst = ethernet_frame(
+            destination, source, 0x0800,
+            ipv4_packet(OUT_SRC, OUT_DST, 17, b"", fragment_offset=1))
+        match = udp_ipv4_frame(
+            destination, source, OUT_SRC, OUT_DST, 5555, 40000,
+            payload_for("NOL3M", 2))
+        wrong_port = udp_ipv4_frame(
+            destination, source, OUT_SRC, OUT_DST, 40001, 40002,
+            payload_for("NOL3P", 3))
+        wrong_proto = udp_ipv4_frame(
+            destination, source, OUT_SRC, OUT_DST, 5555, 40003,
+            payload_for("NOL3T", 4), protocol=6)
+        frames = [ipv6_nonfirst, ipv4_nonfirst, match, wrong_port, wrong_proto]
+        expected_passed = frames[:3]
+        receivers = [
+            scenario.start_receiver(index, len(expected_passed), tag)
+            for index in range(2)
+        ]
+        output = context.art("{}.pcapng".format(tag))
+        stats = context.art("{}.stats.jsonl".format(tag))
+        config = write_config(
+            context, tag, output, stats,
+            interface=scenario.mirror.host_if, filter_mode="symmetric",
+            archive="veth",
+            symmetric={"ports": SYM_PORTS, "protos": SYM_PROTOS},
+        )
+        scenario.start_capture(config, tag)
+        scenario.capture.wait_startup(30)
+        scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+        send_frames_from_mirror(context, scenario.mirror, frames, tag, 0.02)
+        for receiver in receivers:
+            code = receiver.wait(60)
+            check(code == 0, "{}: receiver failed:\n{}".format(tag, receiver.log()))
+        wait_for_capture_packets(scenario.capture, len(expected_passed), 30)
+        wait_for_veth_evaluated(scenario.capture, len(frames), 30)
+        code, log = finish_capture(scenario.capture, tag, 60)
+        check(code == 0, "{}: capture exited {}:\n{}".format(tag, code, log))
+        complete = veth_complete(log)
+        assert_veth_counters(
+            complete, evaluated=len(frames), passed=len(expected_passed),
+            filtered=2, non_ip=0, non_ip_dropped=0, no_ports=2, label=tag,
+        )
+        engines = veth_engine_lines(log)
+        for name in ("engine-zeek", "engine-suricata"):
+            check(int(engines[name]["sent"]) == len(expected_passed),
+                  "{}: {} sent {}".format(tag, name, engines[name]["sent"]))
+        assert_engine_conservation(engines, len(expected_passed), tag)
+        for receiver in receivers:
+            assert_receiver_matches(receiver, expected_passed, tag)
+        assert_pcapng_frames(output, expected_passed, label=tag)
+        assert_meta_and_stats(
+            output, stats, len(expected_passed),
+            "native" if "mode=native" in log else "generic",
+            scenario.mirror.host_if,
+        )
+        return {
+            "evaluated": len(frames),
+            "passed": len(expected_passed),
+            "no_ports": 2,
+            "filtered": 2,
+            "engines_sent": {
+                name: int(engines[name]["sent"]) for name in engines
+            },
+        }
+    finally:
+        scenario.close()
+
+
 # ---------------------------------------------------------------------------
 # Scenario: VLAN / jumbo frames
 # ---------------------------------------------------------------------------
@@ -2503,6 +2584,7 @@ SCENARIOS = {
     "bidirectional": scenario_bidirectional,
     "filter-matrix": scenario_filter_matrix,
     "truncated-header": scenario_truncated_header,
+    "no-l3-release": scenario_no_l3_release,
     "vlan-jumbo": scenario_vlan_jumbo,
     "timestamp": scenario_timestamp,
     "missing-engine": scenario_missing_engine,

@@ -146,6 +146,7 @@ jobs:
             --artifacts "$PWD/artifacts" \
             --scenario filter-matrix \
             --scenario truncated-header \
+            --scenario no-l3-release \
             --os-label "${{ matrix.os }}" 2>&1 | tee "stage4-filter-${{ matrix.os }}.log"
 
       - name: Upload filter evidence
