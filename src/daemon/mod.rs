@@ -27,7 +27,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -151,9 +151,40 @@ impl ApiError {
 struct Snapshot {
     phase: Phase,
     since: SystemTime,
-    session: Option<SessionPaths>,
+    session: Option<SessionRecord>,
     last_error: Option<String>,
     restart_required: Vec<String>,
+}
+
+/// One capture port of the current daemon session.
+#[derive(Clone)]
+pub struct PortSession {
+    pub iface: String,
+    pub paths: SessionPaths,
+}
+
+/// All files of one daemon-managed session (one port or several).
+#[derive(Clone)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub multi_port: bool,
+    pub ports: Vec<PortSession>,
+}
+
+impl SessionRecord {
+    fn first(&self) -> Option<&SessionPaths> {
+        self.ports.first().map(|port| &port.paths)
+    }
+
+    fn all_paths(&self) -> impl Iterator<Item = &SessionPaths> {
+        self.ports.iter().map(|port| &port.paths)
+    }
+}
+
+struct SpawnRequest {
+    config_path: PathBuf,
+    session_id: String,
+    reply: mpsc::SyncSender<Result<worker::Worker, String>>,
 }
 
 pub struct Daemon {
@@ -164,10 +195,18 @@ pub struct Daemon {
     /// Serializes `PUT /config` and `reload` so two API clients cannot
     /// interleave a hot update, a rename and a rollback.
     config_write: Mutex<()>,
+    /// Dedicated long-lived thread that spawns workers. A worker's parent-death
+    /// signal is bound to its parent *thread* on Linux, so spawning from a
+    /// short-lived API connection thread would kill capture as soon as the
+    /// start response was written.
+    spawner: Mutex<mpsc::Sender<SpawnRequest>>,
+    /// True while an API stop/shutdown asked the worker to finish; an exit
+    /// without this flag is reported as `failed`, never as a silent idle.
+    api_stop: AtomicBool,
 }
 
 impl Daemon {
-    fn new(options: DaemonOptions) -> Self {
+    fn new(options: DaemonOptions, spawner: mpsc::Sender<SpawnRequest>) -> Self {
         Self {
             options,
             daemon_pid: std::process::id(),
@@ -180,11 +219,20 @@ impl Daemon {
             }),
             worker: Mutex::new(None),
             config_write: Mutex::new(()),
+            spawner: Mutex::new(spawner),
+            api_stop: AtomicBool::new(false),
         }
     }
 
     pub fn lock_config_write(&self) -> std::sync::MutexGuard<'_, ()> {
         match self.config_write.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_spawner(&self) -> std::sync::MutexGuard<'_, mpsc::Sender<SpawnRequest>> {
+        match self.spawner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -218,7 +266,10 @@ impl Daemon {
             "config_path": self.options.config_path.display().to_string(),
             "socket_path": self.options.socket_path.display().to_string(),
             "session": state.session.as_ref().map(session_json),
-            "session_id": state.session.as_ref().map(|session| session.session_id.clone()),
+            "session_id": state
+                .session
+                .as_ref()
+                .map(|session| session.session_id.clone()),
             "last_error": state.last_error,
             "restart_required": state.restart_required,
             "version": env!("CARGO_PKG_VERSION"),
@@ -257,7 +308,7 @@ impl Daemon {
         let (_, effective) = self.parse_config(&text)?;
 
         let session_id = new_session_id_utc();
-        let session = hot::session_paths(&effective.output, &session_id, effective.stats.is_some());
+        let session = build_session_record(&effective, &session_id);
         self.ensure_session_files_absent(&session)?;
 
         // Reap a worker that exited between API calls so `start` follows the
@@ -288,9 +339,35 @@ impl Daemon {
             state.restart_required.clear();
         }
 
-        match worker::Worker::spawn(&self.options, &self.options.config_path, &session) {
+        let (reply, response) = mpsc::sync_channel(1);
+        let request = SpawnRequest {
+            config_path: self.options.config_path.clone(),
+            session_id: session_id.clone(),
+            reply,
+        };
+        if self.lock_spawner().send(request).is_err() {
+            let message = "the nsm-capd worker supervisor is not running".to_string();
+            let mut state = self.lock_state();
+            state.phase = Phase::Failed;
+            state.since = SystemTime::now();
+            state.last_error = Some(message.clone());
+            drop(state);
+            drop(worker_guard);
+            return Err(ApiError::worker_unavailable(message));
+        }
+        let spawned = match response.recv_timeout(Duration::from_secs(60)) {
+            Ok(result) => result,
+            Err(_) => Err(
+                "the worker supervisor did not report a result within 60s; the worker may still be \
+                 starting"
+                    .to_string(),
+            ),
+        };
+
+        match spawned {
             Ok(spawned) => {
                 *worker_guard = Some(spawned);
+                self.api_stop.store(false, Ordering::SeqCst);
                 {
                     let mut state = self.lock_state();
                     state.phase = Phase::Running;
@@ -335,9 +412,11 @@ impl Daemon {
             state.last_error = None;
         }
 
+        self.api_stop.store(true, Ordering::SeqCst);
         running.request_stop();
         match running.wait_until(self.options.stop_timeout) {
             Some(status) => {
+                self.api_stop.store(false, Ordering::SeqCst);
                 let mut state = self.lock_state();
                 if status.success() {
                     state.phase = Phase::Idle;
@@ -386,6 +465,21 @@ impl Daemon {
     /// configuration in both the invalid and restart-required cases.
     pub fn reload_text(&self, text: &str) -> Result<ReloadResult, ApiError> {
         let (_file, _effective) = self.parse_config(text)?;
+
+        if self
+            .lock_state()
+            .session
+            .as_ref()
+            .is_some_and(|session| session.multi_port)
+        {
+            // Multi-port workers do not support live per-port map reloads in
+            // this implementation; report the documented restart requirement
+            // instead of pretending to apply it.
+            return Ok(ReloadResult {
+                applied: Vec::new(),
+                restart_required: vec!["multi_port".to_string()],
+            });
+        }
 
         let mut worker_guard = self.lock_worker();
         let Some(running) = worker_guard.as_mut() else {
@@ -482,25 +576,28 @@ impl Daemon {
         Ok((file, effective))
     }
 
-    fn ensure_session_files_absent(&self, session: &SessionPaths) -> Result<(), ApiError> {
-        let mut paths = vec![session.output.clone(), session.meta.clone()];
-        if let Some(stats) = session.stats.as_ref() {
-            paths.push(stats.clone());
-        }
-        for path in paths {
-            match std::fs::symlink_metadata(&path) {
-                Ok(_) => {
-                    return Err(ApiError::state_conflict(format!(
-                        "session file {} already exists; refusing to overwrite an earlier session",
-                        path.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(ApiError::internal(format!(
-                        "cannot inspect session path {}: {error}",
-                        path.display()
-                    )));
+    fn ensure_session_files_absent(&self, session: &SessionRecord) -> Result<(), ApiError> {
+        for paths in session.all_paths() {
+            let mut candidates = vec![paths.output.clone(), paths.meta.clone()];
+            if let Some(stats) = paths.stats.as_ref() {
+                candidates.push(stats.clone());
+            }
+            for path in candidates {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        return Err(ApiError::state_conflict(format!(
+                            "session file {} already exists; refusing to overwrite an earlier \
+                             session",
+                            path.display()
+                        )));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ApiError::internal(format!(
+                            "cannot inspect session path {}: {error}",
+                            path.display()
+                        )));
+                    }
                 }
             }
         }
@@ -508,12 +605,13 @@ impl Daemon {
     }
 
     fn on_worker_exit(&self, status: std::process::ExitStatus) {
+        let requested = self.api_stop.swap(false, Ordering::SeqCst);
         let mut state = self.lock_state();
         let previous = state.phase;
-        if status.success() {
+        if requested && status.success() {
             state.phase = Phase::Idle;
             state.last_error = None;
-        } else if previous == Phase::Stopping {
+        } else if requested || previous == Phase::Stopping {
             state.phase = Phase::Failed;
             state.last_error = Some(format!(
                 "capture worker exited with {status} while stopping; check the last log lines"
@@ -528,6 +626,7 @@ impl Daemon {
     }
 
     fn stop_for_shutdown(&self) {
+        self.api_stop.store(true, Ordering::SeqCst);
         let mut guard = self.lock_worker();
         if let Some(mut running) = guard.take() {
             running.request_stop();
@@ -542,13 +641,56 @@ pub struct ReloadResult {
     pub restart_required: Vec<String>,
 }
 
-fn session_json(session: &SessionPaths) -> Value {
+fn session_json(session: &SessionRecord) -> Value {
+    let first = session.first();
     json!({
         "session_id": session.session_id,
-        "output": session.output.display().to_string(),
-        "meta": session.meta.display().to_string(),
-        "stats": session.stats.as_ref().map(|path| path.display().to_string()),
+        "multi_port": session.multi_port,
+        "output": first.map(|paths| paths.output.display().to_string()),
+        "meta": first.map(|paths| paths.meta.display().to_string()),
+        "stats": first
+            .and_then(|paths| paths.stats.as_ref())
+            .map(|path| path.display().to_string()),
+        "ports": session
+            .ports
+            .iter()
+            .map(|port| json!({
+                "iface": port.iface,
+                "session_id": port.paths.session_id,
+                "output": port.paths.output.display().to_string(),
+                "meta": port.paths.meta.display().to_string(),
+                "stats": port
+                    .paths
+                    .stats
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+            }))
+            .collect::<Vec<_>>(),
     })
+}
+
+fn build_session_record(effective: &Effective, session_id: &str) -> SessionRecord {
+    let ports = effective
+        .ports
+        .iter()
+        .map(|port| PortSession {
+            iface: port.iface.clone(),
+            paths: SessionPaths {
+                session_id: session_id.to_string(),
+                output: hot::session_output_path(&port.output, session_id),
+                meta: hot::session_meta_path(&port.output, session_id),
+                stats: port
+                    .stats
+                    .as_ref()
+                    .map(|_| hot::session_stats_path(None, &port.output, session_id)),
+            },
+        })
+        .collect();
+    SessionRecord {
+        session_id: session_id.to_string(),
+        multi_port: effective.multi_port,
+        ports,
+    }
 }
 
 fn string_list(value: &Value, key: &str) -> Vec<String> {
@@ -786,7 +928,22 @@ pub fn run(options: DaemonOptions) -> Result<(), ProbeError> {
     })?;
 
     install_signal_handlers()?;
-    let daemon = Arc::new(Daemon::new(options));
+    let (spawn_tx, spawn_rx) = mpsc::channel::<SpawnRequest>();
+    let supervisor_options = options.clone();
+    let _supervisor = std::thread::Builder::new()
+        .name("nsm-capd-supervisor".to_string())
+        .spawn(move || {
+            while let Ok(request) = spawn_rx.recv() {
+                let result = worker::Worker::spawn(
+                    &supervisor_options,
+                    &request.config_path,
+                    &request.session_id,
+                );
+                let _ = request.reply.send(result);
+            }
+        })
+        .map_err(|error| internal(format!("cannot start the nsm-capd supervisor thread: {error}")))?;
+    let daemon = Arc::new(Daemon::new(options, spawn_tx));
     let monitor = spawn_monitor(Arc::clone(&daemon));
 
     println!(

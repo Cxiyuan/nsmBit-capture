@@ -237,6 +237,12 @@ pub struct CaptureArgs {
     /// control socket and behaves exactly like the stage-1 foreground CLI.
     #[arg(long, value_name = "FD", hide = true)]
     pub control_fd: Option<i32>,
+
+    /// Internal: apply daemon session naming for output/meta/stats.
+    /// Hidden from the documented CLI; only nsm-capd sets it, together with
+    /// `--session-id`.
+    #[arg(long, hide = true)]
+    pub daemon_session: bool,
 }
 
 /// Which options the operator actually typed on the command line.

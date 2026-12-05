@@ -5,11 +5,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
-
-use crate::stage1::hot::SessionPaths;
 
 use super::DaemonOptions;
 
@@ -65,17 +63,20 @@ pub struct Worker {
     child: Child,
     pub pid: u32,
     control: ControlClient,
-    pub session: SessionPaths,
-    pub started: Instant,
 }
 
 impl Worker {
     /// Starts the capture CLI as a supervised child and waits for its `ready`
-    /// message, which is sent only after XDP attach and file creation succeed.
+    /// message, which is sent only after setup succeeds (or after every
+    /// multi-port worker has been prepared).
+    ///
+    /// The daemon calls this from its long-lived supervisor thread: Linux ties
+    /// `PR_SET_PDEATHSIG` to the parent *thread*, so spawning from a short-lived
+    /// API connection thread would terminate the worker with the response.
     pub fn spawn(
         options: &DaemonOptions,
         config_path: &Path,
-        session: &SessionPaths,
+        session_id: &str,
     ) -> Result<Self, String> {
         let (parent_stream, child_stream) = UnixStream::pair()
             .map_err(|error| format!("cannot create the worker control socketpair: {error}"))?;
@@ -89,18 +90,14 @@ impl Worker {
             .arg("capture")
             .arg("--config")
             .arg(config_path)
-            .arg("--output")
-            .arg(&session.output)
             .arg("--session-id")
-            .arg(&session.session_id)
+            .arg(session_id)
+            .arg("--daemon-session")
             .arg("--control-fd")
             .arg(child_fd.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        if let Some(stats) = session.stats.as_ref() {
-            command.arg("--stats-json").arg(stats);
-        }
 
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -162,8 +159,6 @@ impl Worker {
             pid: child.id(),
             child,
             control,
-            session: session.clone(),
-            started: Instant::now(),
         })
     }
 

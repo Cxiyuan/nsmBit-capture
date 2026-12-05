@@ -76,6 +76,9 @@ struct Config {
     /// foreground CLI generates a random UUID; `nsm-capd` passes the identifier
     /// that is also part of the session file names.
     session_id: String,
+    /// Additional hard-link aliases for the stats journal (daemon sessions
+    /// only): the configured `stats_path` and its session-suffixed name.
+    stats_aliases: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +158,7 @@ fn run_inner(
     objects: &[RingBufferObject],
     control: &mut Option<ControlChannel>,
 ) -> Result<i32, ProbeError> {
-    if control.is_some() {
+    if control.is_some() || args.daemon_session {
         set_parent_death_signal()?;
     }
 
@@ -187,13 +190,17 @@ fn run_inner(
                 ));
             }
             if control.is_some() {
-                return Err(usage(
-                    "nsm-capd manages one worker session per start and cannot supervise a \
-                     [[capture]] multi-port configuration; use `nsmbit capture --config` for \
-                     multi-port capture",
-                ));
+                let control_owned = control.take();
+                return multi::run(
+                    &args,
+                    explicit,
+                    config_file,
+                    objects,
+                    veth_plan.as_ref(),
+                    control_owned,
+                );
             }
-            return multi::run(&args, explicit, config_file, objects, veth_plan.as_ref());
+            return multi::run(&args, explicit, config_file, objects, veth_plan.as_ref(), None);
         }
     }
 
@@ -382,6 +389,13 @@ fn build_config(
         )));
     }
 
+    let session_id = args.session_id.clone().unwrap_or_else(new_session_id);
+    if args.daemon_session && args.session_id.is_none() {
+        return Err(usage(
+            "--daemon-session requires --session-id; nsm-capd always passes both",
+        ));
+    }
+
     if output.file_name().is_none() {
         return Err(usage(
             "output must name a file, for example /var/tmp/mirror0.pcapng",
@@ -394,14 +408,40 @@ fn build_config(
         )));
     }
 
-    let meta_path = SessionInfo::meta_path_for(&output);
-    if meta_path == output {
+    let base_meta_path = SessionInfo::meta_path_for(&output);
+    if base_meta_path == output {
         return Err(usage(
             "output must not already use the .meta.json suffix; choose a .pcapng path",
         ));
     }
 
-    let stats_json = resolve_stats(args, explicit, file, &output, &meta_path)?;
+    let base_stats = resolve_stats(args, explicit, file, &output, &base_meta_path)?;
+
+    let (output, meta_path, stats_json, stats_aliases) = if args.daemon_session {
+        // Daemon sessions get a unique file set. The pcapng/meta names come
+        // from the configured output; stats are canonical under the output
+        // stem so status/meta stay consistent, with the configured
+        // `stats_path` (and its session-suffixed form) as hard-link aliases.
+        let named_output = hot::session_output_path(&output, &session_id);
+        let meta_path = SessionInfo::meta_path_for(&named_output);
+        let canonical_stats = base_stats
+            .as_ref()
+            .map(|_| hot::session_stats_path(None, &output, &session_id));
+        let mut aliases = Vec::new();
+        if let Some(configured) = base_stats.as_ref() {
+            let suffixed = hot::session_stats_path(Some(configured), &output, &session_id);
+            if Some(&suffixed) != canonical_stats.as_ref() {
+                aliases.push(suffixed);
+            }
+            if Some(configured) != canonical_stats.as_ref() && !aliases.contains(configured) {
+                aliases.push(configured.clone());
+            }
+        }
+        (named_output, meta_path, canonical_stats, aliases)
+    } else {
+        (output, base_meta_path, base_stats, Vec::new())
+    };
+
     let filter = resolve_filter(args, explicit, file)?;
 
     Ok(Config {
@@ -418,7 +458,8 @@ fn build_config(
         stats_interval: Duration::from_secs(stats_interval),
         set_promisc: !args.no_promisc,
         multi_port: false,
-        session_id: args.session_id.clone().unwrap_or_else(new_session_id),
+        session_id,
+        stats_aliases,
     })
 }
 
@@ -594,6 +635,50 @@ fn output_parent(output: &Path) -> &Path {
     }
 }
 
+/// Points a configured `stats_path` alias at the session's canonical stats
+/// file with a hard link.
+///
+/// The canonical session file stays unique (`foo.<id>.stats.jsonl`); the alias
+/// only mirrors the same inode, so a restart never mixes two sessions and the
+/// operator's configured path still exists while the session runs. An alias
+/// from the previous session is replaced, never followed.
+fn link_stats_alias(alias: &Path, canonical: &Path) -> Result<(), ProbeError> {
+    if alias == canonical {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(alias) {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                return Err(io_error(format!(
+                    "stats alias {} is a directory; choose a file path",
+                    alias.display()
+                )));
+            }
+            std::fs::remove_file(alias).map_err(|error| {
+                io_error(format!(
+                    "cannot replace the previous stats alias {}: {error}",
+                    alias.display()
+                ))
+            })?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "cannot inspect the stats alias {}: {error}",
+                alias.display()
+            )));
+        }
+    }
+    std::fs::hard_link(canonical, alias).map_err(|error| {
+        io_error(format!(
+            "cannot link the configured stats path {} to the session stats file {}: {error}; \
+             the configured stats directory must be on the same filesystem",
+            alias.display(),
+            canonical.display()
+        ))
+    })
+}
+
 fn ensure_output_directory(config: &Config) -> Result<(), ProbeError> {
     let parent = output_parent(&config.output);
     if !parent.is_dir() {
@@ -705,6 +790,18 @@ fn run_session(
             return Err(error);
         }
     };
+
+    if let Some(canonical) = config.stats_json.as_ref() {
+        for alias in &config.stats_aliases {
+            if let Err(error) = link_stats_alias(alias, canonical) {
+                drop(journal);
+                let _ = std::fs::remove_file(canonical);
+                publish_abort_meta(&info, &stats, start_wall, &error);
+                abort_setup(Some(writer), &mut backend);
+                return Err(error);
+            }
+        }
+    }
 
     let start_error = match journal.as_mut() {
         Some(journal) => journal

@@ -42,6 +42,16 @@ use super::veth::{VethHandle, VethPlan};
 /// interface/probe lookups) so the daemon can validate a
 /// `PUT /nsm-cap/v1/config` before writing anything, and the worker can compare
 /// a reload candidate with its startup baseline.
+/// One capture port of an effective configuration.
+#[derive(Debug, Clone)]
+pub struct EffectivePort {
+    pub iface: String,
+    pub output: PathBuf,
+    pub snaplen: u32,
+    pub ring_buffer: u32,
+    pub stats: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Effective {
     pub iface: String,
@@ -55,49 +65,19 @@ pub struct Effective {
     pub stats: Option<PathBuf>,
     pub filter: Option<PacketFilter>,
     pub veth: Option<VethPlan>,
+    /// All ports of this configuration. A single-port file yields one entry.
+    pub ports: Vec<EffectivePort>,
+    pub multi_port: bool,
 }
 
 impl Effective {
     /// Validates the file and resolves documented defaults.
     ///
-    /// `[[capture]]` (multi-port) is rejected: `nsm-capd` manages exactly one
-    /// worker session per start, matching the FP-6 scope. An operator who needs
-    /// multi-port capture keeps using `nsmbit capture` directly.
+    /// Both the flat single-port form and the multi-port `[[capture]]` array are
+    /// accepted. Multi-port validation mirrors `nsmbit capture --config`: each
+    /// port owns its iface/output/snaplen/ring buffer/stats, while duration,
+    /// max file size, reserve and stats interval stay top-level.
     pub fn from_file(file: &FileConfig) -> Result<Self, ProbeError> {
-        if file.capture.is_some() {
-            return Err(usage(
-                "multi-port `[[capture]]` configurations are not managed by nsm-capd yet; use \
-                 `nsmbit capture --config` for multi-port capture, or define one flat \
-                 iface/output pair for the daemon",
-            ));
-        }
-
-        let iface = file.iface.clone().ok_or_else(|| {
-            usage("config has no `iface`; nsm-capd needs one mirror interface per worker")
-        })?;
-        crate::net::validate_iface_name(&iface)?;
-
-        let output = file.output.clone().ok_or_else(|| {
-            usage("config has no `output`; nsm-capd needs a pcapng path per worker")
-        })?;
-        if output.file_name().is_none() {
-            return Err(usage(
-                "output must name a file, for example /var/tmp/mirror0.pcapng",
-            ));
-        }
-
-        let snaplen = file.snaplen.unwrap_or(DEFAULT_SNAPLEN);
-        if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
-            return Err(usage(format!(
-                "snaplen must be between {MIN_SNAPLEN} and {MAX_SNAPLEN} (config key `snaplen`)"
-            )));
-        }
-
-        let ring_buffer = match file.ring_buffer.as_ref() {
-            Some(value) => config::ring_buffer(value)?,
-            None => STAGE1_RING_BUFFER_BYTES,
-        };
-
         let duration_seconds = file.duration.unwrap_or(limits::DEFAULT_DURATION_SECONDS);
         if !(1..=limits::MAX_DURATION_SECONDS).contains(&duration_seconds) {
             return Err(usage(format!(
@@ -128,31 +108,140 @@ impl Effective {
             )));
         }
 
-        let stats = match (file.stats, &file.stats_path) {
-            (Some(false), Some(_)) => {
+        let veth = VethPlan::from_file(Some(file))?;
+
+        if let Some(ports) = file.capture.as_ref() {
+            if ports.is_empty() {
                 return Err(usage(
-                    "config sets `stats = false` but also sets `stats_path`; remove one of them",
+                    "config file has an empty `capture` array; define at least one [[capture]] \
+                     port or remove the key to use single-port mode",
                 ));
             }
-            (Some(true), None) => {
-                return Err(usage(
-                    "config sets `stats = true` but has no `stats_path`; add `stats_path` or set \
-                     `stats = false`",
-                ));
+            let mut ambiguous = Vec::new();
+            if file.iface.is_some() {
+                ambiguous.push("iface");
             }
-            (_, Some(path)) => Some(path.clone()),
-            (_, None) => None,
-        };
-        if let Some(path) = &stats {
-            let meta = output.with_extension("meta.json");
-            if path == &output || path == &meta {
-                return Err(usage(
-                    "the stats path must differ from the output and from the derived .meta.json path",
-                ));
+            if file.output.is_some() {
+                ambiguous.push("output");
             }
+            if file.filter.is_some() {
+                ambiguous.push("filter");
+            }
+            if file.stats.is_some() {
+                ambiguous.push("stats");
+            }
+            if file.stats_path.is_some() {
+                ambiguous.push("stats_path");
+            }
+            if !ambiguous.is_empty() {
+                return Err(usage(format!(
+                    "config defines [[capture]] ports, so top-level {} must be set per port or \
+                     removed; only shared settings apply to all ports",
+                    ambiguous.join("/")
+                )));
+            }
+            let mut effective_ports = Vec::with_capacity(ports.len());
+            let mut seen_ifaces = std::collections::HashSet::new();
+            for (index, port) in ports.iter().enumerate() {
+                let label = format!("capture port #{} ({})", index + 1, port.iface);
+                crate::net::validate_iface_name(&port.iface)
+                    .map_err(|error| usage(format!("{label}: {error}")))?;
+                if !seen_ifaces.insert(port.iface.clone()) {
+                    return Err(usage(format!(
+                        "{label}: interface {} is configured more than once",
+                        port.iface
+                    )));
+                }
+                if port.output.file_name().is_none() {
+                    return Err(usage(format!(
+                        "{label}: output must name a file, for example /var/tmp/mirror0.pcapng"
+                    )));
+                }
+                let snaplen = port
+                    .snaplen
+                    .or(file.snaplen)
+                    .unwrap_or(DEFAULT_SNAPLEN);
+                if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
+                    return Err(usage(format!(
+                        "{label}: snaplen must be between {MIN_SNAPLEN} and {MAX_SNAPLEN}"
+                    )));
+                }
+                let ring_buffer = match port
+                    .ring_buffer
+                    .as_ref()
+                    .or(file.ring_buffer.as_ref())
+                {
+                    Some(value) => config::ring_buffer(value)?,
+                    None => STAGE1_RING_BUFFER_BYTES,
+                };
+                let stats = resolve_stats_path(
+                    port.stats,
+                    &port.stats_path,
+                    &port.output,
+                    &label,
+                )?;
+                if veth.is_none() {
+                    if let Some(expression) = port.filter.as_deref() {
+                        PacketFilter::parse(expression).map_err(|error| {
+                            usage(format!("{label}: config key `filter`: {error}"))
+                        })?;
+                    }
+                }
+                effective_ports.push(EffectivePort {
+                    iface: port.iface.clone(),
+                    output: port.output.clone(),
+                    snaplen,
+                    ring_buffer,
+                    stats,
+                });
+            }
+
+            let first = effective_ports[0].clone();
+            return Ok(Self {
+                iface: first.iface,
+                output: first.output,
+                snaplen: first.snaplen,
+                ring_buffer: first.ring_buffer,
+                duration: Duration::from_secs(duration_seconds),
+                max_file_size,
+                reserve_size,
+                stats_interval: Duration::from_secs(stats_interval_seconds),
+                stats: first.stats,
+                filter: None,
+                veth,
+                ports: effective_ports,
+                multi_port: true,
+            });
         }
 
-        let veth = VethPlan::from_file(Some(file))?;
+        let iface = file.iface.clone().ok_or_else(|| {
+            usage("config has no `iface`; nsm-capd needs one mirror interface per worker")
+        })?;
+        crate::net::validate_iface_name(&iface)?;
+
+        let output = file.output.clone().ok_or_else(|| {
+            usage("config has no `output`; nsm-capd needs a pcapng path per worker")
+        })?;
+        if output.file_name().is_none() {
+            return Err(usage(
+                "output must name a file, for example /var/tmp/mirror0.pcapng",
+            ));
+        }
+
+        let snaplen = file.snaplen.unwrap_or(DEFAULT_SNAPLEN);
+        if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
+            return Err(usage(format!(
+                "snaplen must be between {MIN_SNAPLEN} and {MAX_SNAPLEN} (config key `snaplen`)"
+            )));
+        }
+
+        let ring_buffer = match file.ring_buffer.as_ref() {
+            Some(value) => config::ring_buffer(value)?,
+            None => STAGE1_RING_BUFFER_BYTES,
+        };
+
+        let stats = resolve_stats_path(file.stats, &file.stats_path, &output, "config")?;
+
         let filter = if veth.is_some() {
             None
         } else {
@@ -166,19 +255,60 @@ impl Effective {
         };
 
         Ok(Self {
-            iface,
-            output,
+            iface: iface.clone(),
+            output: output.clone(),
             snaplen,
             ring_buffer,
             duration: Duration::from_secs(duration_seconds),
             max_file_size,
             reserve_size,
             stats_interval: Duration::from_secs(stats_interval_seconds),
-            stats,
+            stats: stats.clone(),
             filter,
             veth,
+            ports: vec![EffectivePort {
+                iface,
+                output,
+                snaplen,
+                ring_buffer,
+                stats,
+            }],
+            multi_port: false,
         })
     }
+}
+
+fn resolve_stats_path(
+    stats: Option<bool>,
+    stats_path: &Option<PathBuf>,
+    output: &Path,
+    label: &str,
+) -> Result<Option<PathBuf>, ProbeError> {
+    let path = match (stats, stats_path) {
+        (Some(false), Some(_)) => {
+            return Err(usage(format!(
+                "{label} sets `stats = false` but also sets `stats_path`; remove one of them"
+            )));
+        }
+        (Some(true), None) => {
+            return Err(usage(format!(
+                "{label} sets `stats = true` but has no `stats_path`; add `stats_path` or set \
+                 `stats = false`"
+            )));
+        }
+        (_, Some(path)) => Some(path.clone()),
+        (_, None) => None,
+    };
+    if let Some(path) = &path {
+        let meta = output.with_extension("meta.json");
+        if path == output || path == &meta {
+            return Err(usage(format!(
+                "{label}: the stats path must differ from the output and from the derived \
+                 .meta.json path"
+            )));
+        }
+    }
+    Ok(path)
 }
 
 /// Settings captured at worker startup that a reload is compared against.
@@ -197,6 +327,8 @@ pub struct Baseline {
     pub engines: Vec<(String, String)>,
     pub queue_depth: usize,
     pub mtu_check: bool,
+    pub stats: Option<PathBuf>,
+    pub multi_port: bool,
 }
 
 impl Baseline {
@@ -226,6 +358,8 @@ impl Baseline {
             engines,
             queue_depth,
             mtu_check,
+            stats: effective.stats.clone(),
+            multi_port: effective.multi_port,
         }
     }
 
@@ -245,6 +379,12 @@ impl Baseline {
         }
         if self.ring_buffer != candidate.ring_buffer {
             fields.push("ring_buffer");
+        }
+        if self.stats != candidate.stats {
+            fields.push("stats_path");
+        }
+        if self.multi_port != candidate.multi_port {
+            fields.push("multi_port");
         }
 
         // Enabling/disabling veth, or switching between the userspace filter
@@ -409,6 +549,54 @@ fn output_parent(output: &Path) -> &Path {
     }
 }
 
+/// Appends `.<session_id>` before the final extension of `path`.
+fn with_session_suffix(path: &Path, session_id: &str) -> PathBuf {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "capture".to_string());
+    match path.extension() {
+        Some(extension) => {
+            parent.join(format!("{stem}.{session_id}.{}", extension.to_string_lossy()))
+        }
+        None => parent.join(format!("{stem}.{session_id}")),
+    }
+}
+
+/// `foo.pcapng` -> `foo.<session_id>.pcapng`.
+pub fn session_output_path(output: &Path, session_id: &str) -> PathBuf {
+    with_session_suffix(output, session_id)
+}
+
+/// `foo.pcapng` -> `foo.<session_id>.meta.json`.
+pub fn session_meta_path(output: &Path, session_id: &str) -> PathBuf {
+    session_output_path(output, session_id).with_extension("meta.json")
+}
+
+/// Stats filename for a daemon session.
+///
+/// The canonical name is derived from the pcapng output (`foo.<id>.stats.jsonl`)
+/// so the status/meta contract stays stable. A configured `stats_path` keeps
+/// its directory and filename plus the session suffix as an alias:
+/// `custom-events.jsonl` -> `custom-events.<id>.jsonl`.
+pub fn session_stats_path(
+    configured: Option<&Path>,
+    output_base: &Path,
+    session_id: &str,
+) -> PathBuf {
+    match configured {
+        Some(path) => with_session_suffix(path, session_id),
+        None => {
+            let output = session_output_path(output_base, session_id);
+            output.with_extension("stats.jsonl")
+        }
+    }
+}
+
 /// Session file set for one daemon-managed capture session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPaths {
@@ -421,22 +609,13 @@ pub struct SessionPaths {
 /// Builds `foo.<session_id>.pcapng`, `foo.<session_id>.meta.json` and, when
 /// enabled, `foo.<session_id>.stats.jsonl` next to the configured output.
 ///
-/// The foreground `nsmbit capture` contract is untouched: it keeps writing the
+/// The foreground `nsmcap capture` contract is untouched: it keeps writing the
 /// exact `--output` path. Only daemon-managed sessions get this naming.
 pub fn session_paths(output: &Path, session_id: &str, stats_enabled: bool) -> SessionPaths {
-    let parent = match output.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let stem = output
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "capture".to_string());
-
-    let output_path = parent.join(format!("{stem}.{session_id}.pcapng"));
-    let meta = output_path.with_extension("meta.json");
+    let output_path = session_output_path(output, session_id);
+    let meta = session_meta_path(output, session_id);
     let stats = if stats_enabled {
-        Some(parent.join(format!("{stem}.{session_id}.stats.jsonl")))
+        Some(session_stats_path(None, output, session_id))
     } else {
         None
     };

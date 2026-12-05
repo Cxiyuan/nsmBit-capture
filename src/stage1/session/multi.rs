@@ -23,13 +23,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use crate::capture::{
-    install_signal_handlers, request_resource_stop, require_root, resource_stop_kind,
-    STOP_KIND_CPU, STOP_KIND_DISK, STOP_KIND_MEMORY, STOP_KIND_NONE,
+    install_signal_handlers, request_graceful_stop, request_resource_stop, require_root,
+    resource_stop_kind, STOP_KIND_CPU, STOP_KIND_DISK, STOP_KIND_MEMORY, STOP_KIND_NONE,
 };
 use crate::error::{internal, io as io_error, usage, ProbeError};
 use crate::stage1::cli::{CaptureArgs, ExplicitFlags};
 use crate::stage1::config::FileConfig;
+use crate::stage1::control::ControlChannel;
 use crate::stage1::limits;
 use crate::stage1::veth::{self, VethHandle, VethPlan};
 use crate::stage1::RingBufferObject;
@@ -67,6 +70,7 @@ pub(super) fn run(
     file: &FileConfig,
     objects: &[RingBufferObject],
     veth_plan: Option<&VethPlan>,
+    mut control: Option<ControlChannel>,
 ) -> Result<i32, ProbeError> {
     let planned = plan(args, explicit, file, objects)?;
     let ring_total = validate_ports(&planned)?;
@@ -126,6 +130,23 @@ pub(super) fn run(
     }
 
     let started = ready.len();
+    if let Some(channel) = control.as_mut() {
+        if ready.is_empty() {
+            channel.send(&json!({
+                "event": "error",
+                "code": "worker_unavailable",
+                "message": "no capture port could be prepared; see the daemon log",
+            }))?;
+        } else {
+            channel.send(&json!({
+                "event": "ready",
+                "pid": std::process::id(),
+                "session_id": args.session_id,
+                "multi_port": true,
+                "ports": started,
+            }))?;
+        }
+    }
     let monitor_ports: Vec<MonitorPort> = ready
         .iter()
         .map(|port| MonitorPort {
@@ -171,8 +192,14 @@ pub(super) fn run(
             }
 
             let monitor_active = Arc::clone(&active);
+            let monitor_control = control.take();
             let monitor = scope.spawn(move || {
-                resource_monitor(monitor_active, monitor_ports, stats_interval);
+                resource_monitor(
+                    monitor_active,
+                    monitor_ports,
+                    stats_interval,
+                    monitor_control,
+                );
             });
 
             let mut results = Vec::new();
@@ -456,7 +483,44 @@ impl Drop for ActiveGuard {
 ///
 /// Crossing a hard limit requests a process-wide stop; each port then finalises
 /// with a non-zero exit code and `resource_limit` / `disk_full` metadata.
-fn resource_monitor(active: Arc<AtomicUsize>, ports: Vec<MonitorPort>, stats_interval: Duration) {
+fn service_multi_control(channel: &mut ControlChannel) -> Result<(), ProbeError> {
+    for message in channel.take_messages()? {
+        match message.get("op").and_then(serde_json::Value::as_str) {
+            Some("stop") => {
+                channel.send(&json!({ "ok": true }))?;
+                request_graceful_stop();
+                break;
+            }
+            Some("reload") => {
+                // Per-port hot reload is not implemented; the daemon treats
+                // this as restart_required and keeps the running session.
+                channel.send(&json!({
+                    "ok": true,
+                    "applied": Vec::<String>::new(),
+                    "restart_required": ["multi_port"],
+                }))?;
+            }
+            other => {
+                channel.send(&json!({
+                    "ok": false,
+                    "code": "invalid_config",
+                    "message": format!(
+                        "unsupported multi-port control op {other:?}; supported ops are `reload` \
+                         and `stop`"
+                    ),
+                }))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resource_monitor(
+    active: Arc<AtomicUsize>,
+    ports: Vec<MonitorPort>,
+    stats_interval: Duration,
+    mut control: Option<ControlChannel>,
+) {
     let start = Instant::now();
     let mut last_sample = Instant::now();
     let mut last_print = Instant::now();
@@ -464,7 +528,28 @@ fn resource_monitor(active: Arc<AtomicUsize>, ports: Vec<MonitorPort>, stats_int
     let mut cpu_over_samples = 0u32;
 
     while active.load(Ordering::SeqCst) > 0 {
-        std::thread::sleep(Duration::from_millis(250));
+        if let Some(channel) = control.as_mut() {
+            let mut pollfd = libc::pollfd {
+                fd: channel.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pollfd, 1, 250) };
+            if rc > 0 {
+                if let Err(error) = service_multi_control(channel) {
+                    eprintln!("warning: multi-port control channel: {error}; stopping safely");
+                    request_graceful_stop();
+                    control = None;
+                }
+            } else if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    eprintln!("warning: multi-port control poll failed: {error}");
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(250));
+        }
         let now = Instant::now();
         if now.duration_since(last_sample) < Duration::from_secs(1) {
             continue;
