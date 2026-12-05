@@ -814,7 +814,7 @@ fn capture_loop(
     // bounded shutdown drain while the callback's mutable borrow of the writer
     // and counters is still live.
     let file_limit_reached = Cell::new(false);
-    let mut write_error: RefCell<Option<ProbeError>> = RefCell::new(None);
+    let write_error: RefCell<Option<ProbeError>> = RefCell::new(None);
 
     loop {
         let mut stop_reason = None;
