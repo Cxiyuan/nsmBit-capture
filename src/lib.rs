@@ -18,6 +18,7 @@ compile_error!("nsmbit supports Linux only: it relies on XDP/eBPF and Linux netw
 pub mod backend;
 pub mod capture;
 pub mod cli;
+pub mod daemon;
 pub mod error;
 pub mod model;
 pub mod net;

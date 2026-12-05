@@ -1,0 +1,182 @@
+# nsm-cap capture configuration file (schema for `nsm-cap capture --config`).
+#
+# The project is nsmbit; this component/CLI is nsm-cap and the supervisor is
+# nsm-capd. `nsmbit` remains a deprecated-compatible wrapper for old scripts.
+#
+# Copy this file next to your deployment (for example /etc/nsm-cap/nsm-cap.toml),
+# edit the values, then either run it in the foreground:
+#
+#   sudo nsm-cap capture --config /etc/nsm-cap/nsm-cap.toml
+#
+# or let the supervisor manage it (session file naming and the local API):
+#
+#   sudo nsm-capd --config /etc/nsm-cap/nsm-cap.toml
+#
+# Validate first without touching XDP, root or the output files:
+#
+#   nsm-cap capture --config /etc/nsm-cap/nsm-cap.toml --check-config
+#
+# Every key is optional. Explicit command-line flags override the file; keys
+# omitted here use the same defaults as the command line. Relative paths are
+# resolved against the current working directory.
+#
+# Unknown keys and wrong value types are rejected with a line number instead of
+# being ignored.
+
+# Mirror/SPAN interface that XDP attaches to. Required.
+iface = "ens192"
+
+# Output pcapng file. `<output>.meta.json` is written next to it. Required.
+# When nsm-capd owns the session, each start/restart writes a new file set:
+#   foo.<session_id>.pcapng / .meta.json / .stats.jsonl
+# The foreground `nsm-cap capture` command keeps this exact path.
+output = "/var/tmp/mirror.pcapng"
+
+# Bytes of each frame to keep, 64..=65535. Default 9000 (jumbo frames).
+# Keep it <= interface MTU + 18 to avoid truncating nothing and warning.
+snaplen = 9000
+
+# Userspace filter (comma = AND, `|` = OR, `!` = negate the field, CIDR and
+# port ranges supported):
+#   proto=tcp|udp|icmp, ip=ADDR|CIDR, src_ip=ADDR|CIDR, dst_ip=ADDR|CIDR,
+#   port=PORT|MIN-MAX, src_port=..., dst_port=...
+# Example: proto=tcp|udp,port=80|443|8000-8080,!src_ip=10.0.0.0/8
+# Omit the key (or use --no-filter) to capture all. The old `key=value` form is
+# unchanged. Omit the key (or use --no-filter) to capture all.
+#filter = "proto=tcp,port=443"
+
+# Capture duration in seconds, 1..=3600. Default 3600 (one hour).
+duration = 3600
+
+# Stop before one pcapng file exceeds this size. Default 10GB.
+# Quoted size string: B/KB/MB/GB/TB (powers of 1024) or a byte count such as
+# "10737418240".
+max_file_size = "10GB"
+
+# Free space kept for the analysis engine, frontend and system.
+# Default: the larger of 20GB or 10% of the output filesystem.
+# 0 disables the guard (not recommended on production appliances).
+reserve_size = "20GB"
+
+# Ring buffer capacity. Only the capacities compiled into the binary work:
+# 64MB (default) or 128MB (maximum). 128MB needs ~128MB less RAM for other
+# processes and is the hard upper bound.
+ring_buffer = "64MB"
+
+# Structured .stats.jsonl event stream for the analysis engine.
+# Foreground `nsm-cap capture`: stats = true requires stats_path.
+# nsm-capd: stats = true without stats_path derives
+#   foo.<session_id>.stats.jsonl from `output` (per port for [[capture]]);
+#   an explicit stats_path is written directly with the session suffix
+#   (custom-events.jsonl -> custom-events.<session_id>.jsonl), so it may live
+#   on another filesystem. stats = false or an omitted key writes no stats.
+# stats = false must not set stats_path.
+# --check-config opens an existing stats file without truncating it. If the
+# file belongs to another user (for example root:root 0600 from a sudo
+# capture), run --check-config with the same privileges as capture (sudo);
+# otherwise it exits 2 with an ownership hint instead of reporting config_ok.
+stats = false
+#stats_path = "/var/tmp/mirror.stats.jsonl"
+
+# Seconds between periodic `stats` events and screen statistics, 1..=300.
+# Default 5. Only meaningful when stats is enabled.
+stats_interval = 5
+
+# ---------------------------------------------------------------------------
+# Stage 4: real-time delivery to the analysis engines (optional)
+#
+# When enabled, every captured frame that matches the symmetric rule is copied
+# to one aggregate veth per engine. The symmetric rule is evaluated inside the
+# XDP program (LPM tries for `nets`, port/protocol bitmaps); userspace only
+# reads the record's match bit and enqueues the engine copies, so there is no
+# second userspace filter that could drift. The veths are created by the
+# container orchestrator / operator; nsmbit only opens their host end and never
+# creates, deletes or reconfigures them. The host end must have an MTU that can
+# carry `snaplen` (for 9000-byte jumbo frames: `ip link set dev <veth> mtu 9000`).
+#
+# The engine receives the original Ethernet frame, including VLAN/QinQ tags,
+# with no custom metadata; T0 is only in the pcapng archive. A malformed or
+# non-IP frame is counted and, by default, not sent; a frame truncated by
+# snaplen is forwarded and counted so a flow is never silently dropped.
+#
+# The symmetric rule (stateless; both directions match):
+#   (src_ip in nets OR dst_ip in nets)
+#   AND (src_port in ports OR dst_port in ports)
+#   AND (proto in protos, when configured)
+# Multiple values of one field are OR-ed, different fields are AND-ed.
+#
+# When [veth] is enabled, the top-level `filter` key and per-port
+# `[[capture]].filter` must not be set: the veth rule is the one filter shared
+# by the engine copies and (by default) the pcapng archive.
+#
+# The default engine names are (Linux interface names are limited to 15
+# characters, so keep custom names short):
+#   engine-zeek      -> nsmbit-zeek
+#   engine-suricata  -> nsmbit-suricata
+# Use [[veth.engine]] to override them or to disable one engine path.
+# ---------------------------------------------------------------------------
+#
+# [veth]
+# enabled = true
+# # "symmetric" (default) or "all".
+# filter = "symmetric"
+# # "veth" (default: same as the engine copies) or "all" (full archive; more
+# # disk and CPU, but the XDP ring path is never dropped by the veth filter).
+# archive_filter = "veth"
+# # Bounded queue per engine, in frames (16..=1000000; default 4096). A full
+# # queue is counted as queue_dropped and never blocks capture.
+# queue_depth = 4096
+# # Refuse an engine path whose veth MTU cannot carry snaplen (default true).
+# mtu_check = true
+# # Non-IP frames (ARP/LLDP/...): "drop" (default, counted) or "pass".
+# non_ip = "drop"
+# # Malformed L2/VLAN/IP header: "drop" (default, counted) or "pass".
+# parse_failure = "drop"
+#
+# [veth.symmetric]
+# nets = ["10.0.0.0/8", "192.168.0.0/16"]
+# ports = [80, 443, 53]
+# # Optional; names tcp/udp/icmp/icmpv6 or IP protocol numbers.
+# protos = ["tcp", "udp"]
+#
+# [[veth.engine]]
+# name = "engine-zeek"
+# iface = "nsmbit-zeek"
+#
+# [[veth.engine]]
+# name = "engine-suricata"
+# iface = "nsmbit-suricata"
+
+# ---------------------------------------------------------------------------
+# Multi-port capture (optional)
+#
+# Replace the single-port `iface`/`output`/`filter`/`stats`/`stats_path` keys
+# above with one [[capture]] table per mirror interface. Shared settings
+# (duration, max_file_size, snaplen, reserve_size, ring_buffer, stats_interval)
+# stay at the top level and act as defaults; snaplen, filter, ring_buffer,
+# stats and stats_path may be overridden inside a table. TOML requires those
+# shared keys to appear before the first [[capture]] table.
+#
+# Each port writes independent pcapng/meta/stats files and has its own ring
+# buffer. Duplicate interfaces and overlapping paths are rejected. The sum of
+# all ring buffers is limited to 192MB (for example 128MB+64MB or 3 x 64MB);
+# 2 x 128MB would exceed the 512MiB process limit because each ring is
+# resident roughly twice. The process still stops safely if resident memory
+# exceeds 512 MiB or CPU stays above two cores.
+#
+# Do not combine [[capture]] with --iface/--output/--filter/--stats-json on
+# the command line; those options would be ambiguous.
+#
+# [[capture]]
+# iface = "ens192"
+# output = "/var/tmp/mirror0.pcapng"
+# ring_buffer = "128MB"
+# stats = true
+# stats_path = "/var/tmp/mirror0.stats.jsonl"
+#
+# [[capture]]
+# iface = "ens224"
+# output = "/var/tmp/mirror1.pcapng"
+# ring_buffer = "64MB"
+# stats = true
+# stats_path = "/var/tmp/mirror1.stats.jsonl"

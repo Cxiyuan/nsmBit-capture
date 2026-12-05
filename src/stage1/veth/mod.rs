@@ -43,6 +43,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::error::{usage, ProbeError};
+use crate::model::{XdpFilterConfig, XdpFilterMode};
 use crate::net;
 
 use super::config::FileConfig;
@@ -254,6 +255,21 @@ impl VethPlan {
     /// that can actually carry them and matches the kernel's own bound.
     pub fn required_mtu(snaplen: u32) -> u32 {
         snaplen.saturating_sub(14)
+    }
+
+    /// XDP filter description for this plan.
+    ///
+    /// Used before the first attach and again on a hot reload, so both paths
+    /// compile exactly the same rule from the same configuration.
+    pub fn xdp_config(&self) -> XdpFilterConfig {
+        match &self.filter {
+            Some(filter) => filter.xdp_config(self.archive),
+            None => XdpFilterConfig {
+                mode: XdpFilterMode::All,
+                archive_all: self.archive == ArchiveMode::All,
+                ..XdpFilterConfig::default()
+            },
+        }
     }
 
     /// One-line description for `config_ok` output.

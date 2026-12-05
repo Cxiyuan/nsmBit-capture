@@ -46,7 +46,7 @@ impl XdpFilterMode {
 ///
 /// Populated from `[veth]`/`[veth.symmetric]`; the LPM tries, port/protocol
 /// bitmaps and mode/flags are written before the program is attached.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XdpFilterConfig {
     pub mode: XdpFilterMode,
     pub archive_all: bool,

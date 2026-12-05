@@ -21,9 +21,13 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::{json, Value};
+
 use super::cli::{CaptureArgs, ExplicitFlags};
 use super::config::{self, FileConfig};
+use super::control::ControlChannel;
 use super::filter::PacketFilter;
+use super::hot::{self, Baseline, HotState};
 use super::ids::new_session_id;
 use super::journal::StatsJournal;
 use super::limits;
@@ -33,8 +37,9 @@ use super::RingBufferObject;
 use crate::backend::aya_backend::AyaBackend;
 use crate::capture::{
     check_interface, check_kernel, install_signal_handlers, monotonic_timestamp_ns,
-    request_resource_stop, require_root, resource_stop_kind, stop_requested, wall_clock_offset_ns,
-    POLL_SLICE, STOP_KIND_CPU, STOP_KIND_DISK, STOP_KIND_MEMORY,
+    request_graceful_stop, request_resource_stop, require_root, resource_stop_kind,
+    set_parent_death_signal, stop_requested, wall_clock_offset_ns, POLL_SLICE, STOP_KIND_CPU,
+    STOP_KIND_DISK, STOP_KIND_MEMORY,
 };
 use crate::error::{interface, internal, io as io_error, permission, usage, ProbeError};
 use crate::model::{
@@ -67,6 +72,10 @@ struct Config {
     /// the aggregate monitor; the single-port path keeps its stage-1
     /// `error` contract (covered by the stage-1 RSS test).
     multi_port: bool,
+    /// Session identifier written to `.meta.json`/`.stats.jsonl`. The
+    /// foreground CLI generates a random UUID; `nsm-capd` passes the identifier
+    /// that is also part of the session file names.
+    session_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +123,42 @@ pub fn run(
     explicit: &ExplicitFlags,
     objects: &[RingBufferObject],
 ) -> Result<i32, ProbeError> {
+    let mut control = match args.control_fd {
+        Some(fd) => Some(ControlChannel::from_raw_fd(fd)?),
+        None => None,
+    };
+    let result = run_inner(args, explicit, objects, &mut control);
+    if let (Some(channel), Err(error)) = (control.as_mut(), &result) {
+        let _ = channel.send(&json!({
+            "event": "error",
+            "code": control_error_code(error),
+            "message": error.to_string(),
+        }));
+    }
+    result
+}
+
+/// Maps a setup error to the control-protocol error code the daemon exposes.
+fn control_error_code(error: &ProbeError) -> &'static str {
+    match error {
+        ProbeError::Usage(_) => "invalid_config",
+        ProbeError::Permission(_) | ProbeError::Interface(_) | ProbeError::Io(_) => {
+            "worker_unavailable"
+        }
+        ProbeError::Internal(_) => "internal",
+    }
+}
+
+fn run_inner(
+    args: CaptureArgs,
+    explicit: &ExplicitFlags,
+    objects: &[RingBufferObject],
+    control: &mut Option<ControlChannel>,
+) -> Result<i32, ProbeError> {
+    if control.is_some() || args.daemon_session {
+        set_parent_death_signal()?;
+    }
+
     let file = match &args.config {
         Some(path) => Some(config::load(path)?),
         None => None,
@@ -141,7 +186,25 @@ pub fn run(
                      port or remove the key to use single-port mode",
                 ));
             }
-            return multi::run(&args, explicit, config_file, objects, veth_plan.as_ref());
+            if control.is_some() {
+                let control_owned = control.take();
+                return multi::run(
+                    &args,
+                    explicit,
+                    config_file,
+                    objects,
+                    veth_plan.as_ref(),
+                    control_owned,
+                );
+            }
+            return multi::run(
+                &args,
+                explicit,
+                config_file,
+                objects,
+                veth_plan.as_ref(),
+                None,
+            );
         }
     }
 
@@ -190,11 +253,33 @@ pub fn run(
 
     install_signal_handlers()?;
 
+    // The reload baseline is the effective configuration read from the same
+    // file the daemon will hand to `reload` operations. Only a supervised
+    // worker needs it; the foreground CLI keeps its stateless behaviour.
+    let baseline = if control.is_some() {
+        let file = file.as_ref().ok_or_else(|| {
+            usage("nsm-capd starts workers with --config; a control channel requires a config file")
+        })?;
+        let effective = hot::Effective::from_file(file)?;
+        Some(Baseline::from_effective(&effective, args.config.clone()))
+    } else {
+        None
+    };
+
     // The veth plan is started once the process is allowed to touch the
     // network. A per-engine failure is isolated inside `veth::start`; capture
     // and the pcapng archive continue, and the exit code exposes the failure.
     let (veth_runtime, veth_handle) = veth::start(veth_plan.as_ref(), config.snaplen);
-    let session_result = run_session(&config, object, ifindex, reserve_bytes, veth_handle);
+    let session_result = run_session(
+        &config,
+        object,
+        ifindex,
+        reserve_bytes,
+        veth_handle,
+        control.as_mut(),
+        baseline.as_ref(),
+        veth_plan.as_ref(),
+    );
     let veth_report = veth_runtime.map(veth::VethRuntime::shutdown);
     if let Some(report) = &veth_report {
         report.print();
@@ -308,6 +393,13 @@ fn build_config(
         )));
     }
 
+    let session_id = args.session_id.clone().unwrap_or_else(new_session_id);
+    if args.daemon_session && args.session_id.is_none() {
+        return Err(usage(
+            "--daemon-session requires --session-id; nsm-capd always passes both",
+        ));
+    }
+
     if output.file_name().is_none() {
         return Err(usage(
             "output must name a file, for example /var/tmp/mirror0.pcapng",
@@ -320,14 +412,44 @@ fn build_config(
         )));
     }
 
-    let meta_path = SessionInfo::meta_path_for(&output);
-    if meta_path == output {
+    let base_meta_path = SessionInfo::meta_path_for(&output);
+    if base_meta_path == output {
         return Err(usage(
             "output must not already use the .meta.json suffix; choose a .pcapng path",
         ));
     }
 
-    let stats_json = resolve_stats(args, explicit, file, &output, &meta_path)?;
+    let (base_stats_enabled, base_stats) = resolve_stats(
+        args,
+        explicit,
+        file,
+        &output,
+        &base_meta_path,
+        args.daemon_session,
+    )?;
+
+    let (output, meta_path, stats_json) = if args.daemon_session {
+        // Daemon sessions get a unique file set. The pcapng/meta names come
+        // from the configured output; the stats journal is written directly to
+        // the configured `stats_path` with the session suffix, or derived from
+        // output when `stats = true` has no `stats_path`. No hard link is used,
+        // so stats may live on a different filesystem.
+        let named_output = hot::session_output_path(&output, &session_id);
+        let meta_path = hot::session_meta_path(&output, &session_id);
+        let stats_json = if base_stats_enabled {
+            Some(hot::session_stats_path(
+                base_stats.as_deref(),
+                &output,
+                &session_id,
+            ))
+        } else {
+            None
+        };
+        (named_output, meta_path, stats_json)
+    } else {
+        (output, base_meta_path, base_stats)
+    };
+
     let filter = resolve_filter(args, explicit, file)?;
 
     Ok(Config {
@@ -344,6 +466,7 @@ fn build_config(
         stats_interval: Duration::from_secs(stats_interval),
         set_promisc: !args.no_promisc,
         multi_port: false,
+        session_id,
     })
 }
 
@@ -359,28 +482,37 @@ fn resolve_stats(
     file: Option<&FileConfig>,
     output: &Path,
     meta_path: &Path,
-) -> Result<Option<PathBuf>, ProbeError> {
-    let path = if args.no_stats {
-        None
+    allow_derived: bool,
+) -> Result<(bool, Option<PathBuf>), ProbeError> {
+    let (enabled, path) = if args.no_stats {
+        (false, None)
     } else if explicit.stats_json {
-        args.stats_json.clone()
+        (true, args.stats_json.clone())
     } else {
         match file {
-            None => None,
+            None => (false, None),
             Some(file) => match (file.stats, &file.stats_path) {
                 (Some(false), Some(_)) => {
                     return Err(usage(
                         "config sets `stats = false` but also sets `stats_path`; remove one of them",
                     ));
                 }
+                (Some(false), None) => (false, None),
                 (Some(true), None) => {
-                    return Err(usage(
-                        "config sets `stats = true` but has no `stats_path`; add `stats_path` or \
-                         set `stats = false`",
-                    ));
+                    if allow_derived {
+                        // Daemon sessions derive foo.<id>.stats.jsonl from the
+                        // output; the foreground CLI keeps its documented
+                        // requirement to name stats_path explicitly.
+                        (true, None)
+                    } else {
+                        return Err(usage(
+                            "config sets `stats = true` but has no `stats_path`; add `stats_path` or \
+                             set `stats = false`",
+                        ));
+                    }
                 }
-                (_, Some(path)) => Some(path.clone()),
-                (_, None) => None,
+                (_, Some(path)) => (true, Some(path.clone())),
+                (_, None) => (false, None),
             },
         }
     };
@@ -401,7 +533,7 @@ fn resolve_stats(
         }
     }
 
-    Ok(path)
+    Ok((enabled, path))
 }
 
 /// Resolves the userspace filter from `--no-filter`, `--filter` or the file.
@@ -530,12 +662,16 @@ fn ensure_output_directory(config: &Config) -> Result<(), ProbeError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_session(
     config: &Config,
     object: &RingBufferObject,
     ifindex: u32,
     reserve_bytes: u64,
     veth: Option<VethHandle>,
+    mut control: Option<&mut ControlChannel>,
+    baseline: Option<&Baseline>,
+    veth_plan: Option<&VethPlan>,
 ) -> Result<i32, ProbeError> {
     let promisc_guard = if config.set_promisc {
         Some(PromiscGuard::enable(&config.iface)?)
@@ -584,7 +720,7 @@ fn run_session(
         }
     };
 
-    let session_id = new_session_id();
+    let session_id = config.session_id.clone();
     let info = SessionInfo {
         output: config.output.clone(),
         meta_path: config.meta_path.clone(),
@@ -660,6 +796,36 @@ fn run_session(
     print_startup(config, ifindex, mode, promisc_enabled, &start_drops);
     warn_environment(config, mode);
 
+    let mut hot = HotState::new(
+        config.filter.clone(),
+        config.duration,
+        config.max_file_size,
+        reserve_bytes,
+        config.stats_interval,
+        veth_plan,
+        veth.as_ref(),
+    );
+
+    if let Some(channel) = control.as_deref_mut() {
+        let ready = json!({
+            "event": "ready",
+            "pid": std::process::id(),
+            "session_id": config.session_id,
+            "interface": config.iface,
+            "output": config.output.display().to_string(),
+            "meta": config.meta_path.display().to_string(),
+            "stats_jsonl": config
+                .stats_json
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        });
+        if let Err(error) = channel.send(&ready) {
+            publish_abort_meta(&info, &stats, start_wall, &error);
+            abort_setup(Some(writer), &mut backend);
+            return Err(error);
+        }
+    }
+
     let loop_result = capture_loop(
         &mut backend,
         &mut writer,
@@ -667,7 +833,9 @@ fn run_session(
         config,
         &mut stats,
         start,
-        reserve_bytes,
+        &mut hot,
+        control,
+        baseline,
         veth.as_ref(),
     );
 
@@ -683,6 +851,7 @@ fn run_session(
         loop_result,
         promisc_guard,
         veth.as_ref(),
+        &hot,
     ))
 }
 
@@ -699,7 +868,18 @@ fn finish_session(
     loop_result: Result<LoopEnd, ProbeError>,
     promisc_guard: Option<PromiscGuard>,
     veth: Option<&VethHandle>,
+    hot: &HotState,
 ) -> i32 {
+    // The final metadata must describe the filter that was actually active
+    // when capture ended, including a hot reload. The running marker keeps the
+    // startup rule, which is correct for an engine that started reading it
+    // earlier.
+    let final_info = SessionInfo {
+        filter: hot.filter.clone(),
+        ..(*info).clone()
+    };
+    let info = &final_info;
+
     let mut failures: Vec<ProbeError> = Vec::new();
     let (mut reason, writer) = match loop_result {
         Ok(LoopEnd::Stopped(reason)) => (reason, Some(writer)),
@@ -772,7 +952,7 @@ fn finish_session(
                         let matched = record.flags & RECORD_FLAG_MATCH != 0;
                         handle.note_shutdown_skipped(matched);
                         shutdown_drops = shutdown_drops.saturating_add(1);
-                    } else if config
+                    } else if hot
                         .filter
                         .as_ref()
                         .is_none_or(|filter| filter.matches(record.payload))
@@ -1040,7 +1220,9 @@ fn capture_loop(
     config: &Config,
     stats: &mut CaptureStats,
     start: Instant,
-    reserve_bytes: u64,
+    hot: &mut HotState,
+    mut control: Option<&mut ControlChannel>,
+    baseline: Option<&Baseline>,
     veth: Option<&VethHandle>,
 ) -> Result<LoopEnd, ProbeError> {
     let offset_ns = wall_clock_offset_ns();
@@ -1056,6 +1238,7 @@ fn capture_loop(
 
     loop {
         let mut stop_reason = None;
+        let control_ready;
         // The callback mutably borrows the counters and writer. Ending its
         // scope before the loop reads them satisfies the borrow checker and
         // mirrors the stage-0 capture loop.
@@ -1075,7 +1258,7 @@ fn capture_loop(
                     // not.
                     let matched = record.flags & RECORD_FLAG_MATCH != 0;
                     handle.ingest(record.payload, record.ts_ns, record.orig_len, matched);
-                } else if let Some(filter) = &config.filter {
+                } else if let Some(filter) = &hot.filter {
                     if !filter.matches(record.payload) {
                         stats.filtered = stats.filtered.saturating_add(1);
                         return true;
@@ -1084,7 +1267,7 @@ fn capture_loop(
 
                 let captured_len = record.payload.len().min(config.snaplen as usize) as u32;
                 let next_size = writer.next_packet_bytes(captured_len);
-                if writer.written_bytes().saturating_add(next_size) > config.max_file_size {
+                if writer.written_bytes().saturating_add(next_size) > hot.max_file_size {
                     file_limit_reached.set(true);
                     return false;
                 }
@@ -1108,12 +1291,17 @@ fn capture_loop(
                 true
             };
 
-            backend.poll_batch(POLL_SLICE, CONTROL_CHECK_RECORDS, &mut callback)?;
+            control_ready = backend.poll_batch_with_fd(
+                POLL_SLICE,
+                CONTROL_CHECK_RECORDS,
+                control.as_deref().map(ControlChannel::raw_fd),
+                &mut callback,
+            )?;
 
             if write_error.borrow().is_none() && !file_limit_reached.get() {
                 stop_reason = if let Some(reason) = global_stop_reason() {
                     Some(reason)
-                } else if start.elapsed() >= config.duration {
+                } else if start.elapsed() >= hot.duration {
                     Some(ExitReason::Duration)
                 } else {
                     None
@@ -1140,6 +1328,18 @@ fn capture_loop(
             }
         }
 
+        if control_ready {
+            if let Some(channel) = control.as_deref_mut() {
+                service_control(channel, backend, hot, baseline, veth)?;
+            }
+            // A control `stop` sets the same process-wide flag as SIGTERM; the
+            // normal finalisation path below handles it. Re-check here so the
+            // stop does not wait for another poll timeout.
+            if stop_reason.is_none() {
+                stop_reason = global_stop_reason();
+            }
+        }
+
         if let Some(error) = write_error.take() {
             // A packet write failed at runtime (usually ENOSPC). The file may
             // end in a truncated block, so `finish_session` must keep it as a
@@ -1158,7 +1358,7 @@ fn capture_loop(
             last_health_check = now;
 
             let space = limits::disk_space(output_parent(&config.output))?;
-            if space.free_bytes < reserve_bytes {
+            if space.free_bytes < hot.reserve_bytes {
                 return Ok(LoopEnd::Stopped(ExitReason::DiskFull));
             }
 
@@ -1186,7 +1386,7 @@ fn capture_loop(
             }
         }
 
-        if now.duration_since(last_stats) >= config.stats_interval {
+        if now.duration_since(last_stats) >= hot.stats_interval {
             last_stats = now;
             if let Some(handle) = veth {
                 // XDP owns the filter counters; add only this interval's delta
@@ -1221,7 +1421,7 @@ fn capture_loop(
                 };
                 if let Err(error) = result {
                     if let Ok(space) = limits::disk_space(output_parent(&config.output)) {
-                        if space.free_bytes < reserve_bytes {
+                        if space.free_bytes < hot.reserve_bytes {
                             return Ok(LoopEnd::Stopped(ExitReason::DiskFull));
                         }
                     }
@@ -1229,6 +1429,211 @@ fn capture_loop(
                 }
             }
         }
+    }
+}
+
+/// Handles every control message queued by the daemon.
+///
+/// A malformed or unsupported request is answered with an error and never
+/// interrupts capture. A broken channel is different: the daemon is gone, so
+/// capture must stop and finalise instead of running unobserved.
+fn service_control(
+    channel: &mut ControlChannel,
+    backend: &mut AyaBackend,
+    hot: &mut HotState,
+    baseline: Option<&Baseline>,
+    veth: Option<&VethHandle>,
+) -> Result<(), ProbeError> {
+    for message in channel.take_messages()? {
+        match message.get("op").and_then(Value::as_str) {
+            Some("stop") => {
+                control_send(channel, &message, json!({ "ok": true }))?;
+                request_graceful_stop();
+                break;
+            }
+            Some("reload") => {
+                handle_reload(channel, &message, backend, hot, baseline, veth)?;
+            }
+            other => {
+                control_send(
+                    channel,
+                    &message,
+                    json!({
+                        "ok": false,
+                        "code": "invalid_config",
+                        "message": format!(
+                            "unsupported control op {other:?}; supported ops are `reload` and `stop`"
+                        ),
+                    }),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Echoes the daemon request id so a timed-out request's late response can be
+/// discarded by the next RPC instead of being mistaken for its answer.
+fn control_send(
+    channel: &mut ControlChannel,
+    request: &Value,
+    mut response: Value,
+) -> Result<(), ProbeError> {
+    if let Some(request_id) = request.get("request_id") {
+        response["request_id"] = request_id.clone();
+    }
+    channel.send(&response)
+}
+
+fn reload_deadline_expired(message: &Value) -> bool {
+    message
+        .get("deadline_ms")
+        .and_then(Value::as_u64)
+        .is_some_and(|deadline| crate::stage1::control::unix_millis() > deadline)
+}
+
+fn handle_reload(
+    channel: &mut ControlChannel,
+    message: &Value,
+    backend: &mut AyaBackend,
+    hot: &mut HotState,
+    baseline: Option<&Baseline>,
+    veth: Option<&VethHandle>,
+) -> Result<(), ProbeError> {
+    if reload_deadline_expired(message) {
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "deadline_exceeded",
+                "message": "the API request already timed out; the configuration was not applied",
+            }),
+        );
+    }
+    let Some(baseline) = baseline else {
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "internal",
+                "message": "this worker was not started by nsm-capd and has no reload baseline",
+            }),
+        );
+    };
+
+    let text = match message.get("config").and_then(Value::as_str) {
+        Some(text) => text.to_string(),
+        None => match baseline.config_path.as_ref() {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) => {
+                    return control_send(
+                        channel,
+                        message,
+                        json!({
+                            "ok": false,
+                            "code": "invalid_config",
+                            "message": format!(
+                                "cannot read config file {}: {error}",
+                                path.display()
+                            ),
+                        }),
+                    );
+                }
+            },
+            None => {
+                return control_send(
+                    channel,
+                    message,
+                    json!({
+                        "ok": false,
+                        "code": "invalid_config",
+                        "message": "reload needs a config file, but this worker has none",
+                    }),
+                );
+            }
+        },
+    };
+
+    let file: FileConfig = match toml::from_str(&text) {
+        Ok(file) => file,
+        Err(error) => {
+            return control_send(
+                channel,
+                message,
+                json!({
+                    "ok": false,
+                    "code": "invalid_config",
+                    "message": format!("invalid TOML: {error}"),
+                }),
+            );
+        }
+    };
+    let candidate = match hot::Effective::from_file(&file) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            return control_send(
+                channel,
+                message,
+                json!({
+                    "ok": false,
+                    "code": "invalid_config",
+                    "message": error.to_string(),
+                }),
+            );
+        }
+    };
+
+    let restart_required = baseline.restart_fields(&candidate);
+    if !restart_required.is_empty() {
+        // Keep the old configuration and old XDP maps entirely; the daemon
+        // persists the file and reports 422 so a later restart applies it.
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": true,
+                "applied": Vec::<String>::new(),
+                "restart_required": restart_required,
+            }),
+        );
+    }
+
+    if reload_deadline_expired(message) {
+        // Parsing/validation may have crossed the deadline; never apply after
+        // the API has already reported a timeout.
+        return control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "deadline_exceeded",
+                "message": "the API request already timed out; the configuration was not applied",
+            }),
+        );
+    }
+
+    match hot.apply(&candidate, backend, veth) {
+        Ok(applied) => control_send(
+            channel,
+            message,
+            json!({
+                "ok": true,
+                "applied": applied,
+                "restart_required": Vec::<String>::new(),
+            }),
+        ),
+        Err(error) => control_send(
+            channel,
+            message,
+            json!({
+                "ok": false,
+                "code": "internal",
+                "message": error.to_string(),
+            }),
+        ),
     }
 }
 

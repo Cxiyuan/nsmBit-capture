@@ -1,5 +1,5 @@
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 use aya::maps::lpm_trie::{Key, LpmTrie};
@@ -247,6 +247,316 @@ impl AyaBackend {
             .get(&(index as u32), 0)
             .map_err(|error| internal(format!("failed to read XDP counter {index}: {error}")))?;
         Ok(values.iter().copied().sum())
+    }
+
+    /// Like [`Self::poll_batch`], but also watches an optional control socket.
+    ///
+    /// Returns `Ok(true)` when the control descriptor became readable, without
+    /// draining the ring in that call; the caller then services the control
+    /// request and resumes polling. This keeps hot reload and graceful stop
+    /// responsive even while mirrored traffic keeps the ring non-empty.
+    pub fn poll_batch_with_fd(
+        &mut self,
+        timeout: Duration,
+        max_records: usize,
+        control_fd: Option<RawFd>,
+        callback: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool, ProbeError> {
+        let processed = self.drain_available(max_records, callback);
+
+        // Always service a pending control message after draining, even when
+        // traffic kept the ring non-empty. Otherwise a sustained flood would
+        // starve reload/stop forever because the early return below skipped
+        // the poll.
+        if let Some(fd) = control_fd {
+            let mut control_poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut control_poll, 1, 0) };
+            if rc < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(internal(format!(
+                        "poll() on the control channel failed: {error}"
+                    )));
+                }
+            } else if rc > 0 && control_poll.revents != 0 {
+                return Ok(true);
+            }
+        }
+
+        if processed > 0 {
+            // There may be more data immediately; do not block yet.
+            return Ok(false);
+        }
+
+        let mut fds = [
+            libc::pollfd {
+                fd: self.ring.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: control_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let fd_count: libc::nfds_t = if control_fd.is_some() { 2 } else { 1 };
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+
+        loop {
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fd_count, timeout_ms) };
+            if rc < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(internal(format!(
+                    "poll() on the ring buffer/control channel failed: {error}"
+                )));
+            }
+            if rc == 0 {
+                return Ok(false);
+            }
+            break;
+        }
+
+        if control_fd.is_some() && fds[1].revents != 0 {
+            return Ok(true);
+        }
+
+        self.drain_available(max_records, callback);
+        Ok(false)
+    }
+
+    /// Applies a new XDP filter rule to the running program.
+    ///
+    /// The update is all-or-nothing from the packet path's point of view:
+    ///
+    /// 1. classification is disabled (every frame is copied, capture never
+    ///    stops), so no frame can observe a half-updated rule;
+    /// 2. the LPM tries and port/protocol bitmaps are reconciled to the new
+    ///    rule; only after every write succeeded is the new mode/flags enabled
+    ///    in the `filter_config` map;
+    /// 3. on any map error the old maps and the old rule are restored and the
+    ///    error is returned, so the caller keeps the old configuration.
+    pub fn update_xdp_filter(
+        &mut self,
+        old: Option<&XdpFilterConfig>,
+        new: &XdpFilterConfig,
+    ) -> Result<(), ProbeError> {
+        let old = old.cloned().unwrap_or_default();
+
+        // Keep the archive bit so a transient disabled window does not change
+        // which frames are copied; only classification is paused.
+        let mut disabled = XdpFilterValue {
+            mode: XdpFilterMode::Disabled.as_u32(),
+            flags: old.value().flags,
+        };
+        self.write_filter_config(disabled)?;
+
+        if let Err(error) = self.reconcile_maps(&old, new) {
+            // Best effort rollback; the old rule stays active either way.
+            let _ = self.reconcile_maps(new, &old);
+            let _ = self.write_filter_config(old.value());
+            return Err(error);
+        }
+
+        disabled.mode = new.value().mode;
+        disabled.flags = new.value().flags;
+        if let Err(error) = self.write_filter_config(disabled) {
+            let _ = self.reconcile_maps(new, &old);
+            let _ = self.write_filter_config(old.value());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn write_filter_config(&mut self, value: XdpFilterValue) -> Result<(), ProbeError> {
+        let map = self
+            .ebpf
+            .map_mut("filter_config")
+            .ok_or_else(|| internal("eBPF object is missing the `filter_config` map"))?;
+        let mut config: Array<&mut MapData, XdpFilterValue> = Array::try_from(map)
+            .map_err(|error| internal(format!("`filter_config` map type is invalid: {error}")))?;
+        config
+            .set(0, value, 0)
+            .map_err(|error| internal(format!("failed to update the XDP filter mode: {error}")))
+    }
+
+    fn reconcile_maps(
+        &mut self,
+        old: &XdpFilterConfig,
+        new: &XdpFilterConfig,
+    ) -> Result<(), ProbeError> {
+        self.reconcile_nets_v4(&old.nets_v4, &new.nets_v4)?;
+        self.reconcile_nets_v6(&old.nets_v6, &new.nets_v6)?;
+        self.reconcile_ports(&old.ports, &new.ports)?;
+        self.reconcile_protos(&old.protos, &new.protos)?;
+        Ok(())
+    }
+
+    fn reconcile_nets_v4(
+        &mut self,
+        old: &[(std::net::Ipv4Addr, u8)],
+        new: &[(std::net::Ipv4Addr, u8)],
+    ) -> Result<(), ProbeError> {
+        if old.is_empty() && new.is_empty() {
+            return Ok(());
+        }
+        let map = self
+            .ebpf
+            .map_mut("nets_v4")
+            .ok_or_else(|| internal("eBPF object is missing the `nets_v4` map"))?;
+        let mut trie: LpmTrie<&mut MapData, u32, u8> = LpmTrie::try_from(map)
+            .map_err(|error| internal(format!("`nets_v4` LPM trie is invalid: {error}")))?;
+        for (address, prefix) in old {
+            if new.contains(&(*address, *prefix)) {
+                continue;
+            }
+            let key = Key::new(u32::from(*prefix), u32::from(*address).to_be());
+            match trie.get(&key, 0) {
+                Ok(_) => {
+                    trie.remove(&key).map_err(|error| {
+                        internal(format!(
+                            "failed to remove {address}/{prefix} from `nets_v4`: {error}"
+                        ))
+                    })?;
+                }
+                Err(MapError::KeyNotFound) => {}
+                Err(error) => {
+                    return Err(internal(format!(
+                        "failed to look up {address}/{prefix} in `nets_v4`: {error}"
+                    )));
+                }
+            }
+        }
+        for (address, prefix) in new {
+            if old.contains(&(*address, *prefix)) {
+                continue;
+            }
+            let key = Key::new(u32::from(*prefix), u32::from(*address).to_be());
+            trie.insert(&key, 1u8, 0).map_err(|error| {
+                internal(format!(
+                    "failed to insert {address}/{prefix} into `nets_v4`: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_nets_v6(
+        &mut self,
+        old: &[(std::net::Ipv6Addr, u8)],
+        new: &[(std::net::Ipv6Addr, u8)],
+    ) -> Result<(), ProbeError> {
+        if old.is_empty() && new.is_empty() {
+            return Ok(());
+        }
+        let map = self
+            .ebpf
+            .map_mut("nets_v6")
+            .ok_or_else(|| internal("eBPF object is missing the `nets_v6` map"))?;
+        let mut trie: LpmTrie<&mut MapData, XdpIpv6Addr, u8> = LpmTrie::try_from(map)
+            .map_err(|error| internal(format!("`nets_v6` LPM trie is invalid: {error}")))?;
+        for (address, prefix) in old {
+            if new.contains(&(*address, *prefix)) {
+                continue;
+            }
+            let key = Key::new(u32::from(*prefix), XdpIpv6Addr(address.octets()));
+            match trie.get(&key, 0) {
+                Ok(_) => {
+                    trie.remove(&key).map_err(|error| {
+                        internal(format!(
+                            "failed to remove {address}/{prefix} from `nets_v6`: {error}"
+                        ))
+                    })?;
+                }
+                Err(MapError::KeyNotFound) => {}
+                Err(error) => {
+                    return Err(internal(format!(
+                        "failed to look up {address}/{prefix} in `nets_v6`: {error}"
+                    )));
+                }
+            }
+        }
+        for (address, prefix) in new {
+            if old.contains(&(*address, *prefix)) {
+                continue;
+            }
+            let key = Key::new(u32::from(*prefix), XdpIpv6Addr(address.octets()));
+            trie.insert(&key, 1u8, 0).map_err(|error| {
+                internal(format!(
+                    "failed to insert {address}/{prefix} into `nets_v6`: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_ports(&mut self, old: &[u16], new: &[u16]) -> Result<(), ProbeError> {
+        if old.is_empty() && new.is_empty() {
+            return Ok(());
+        }
+        let map = self
+            .ebpf
+            .map_mut("ports")
+            .ok_or_else(|| internal("eBPF object is missing the `ports` map"))?;
+        let mut ports: Array<&mut MapData, u8> = Array::try_from(map)
+            .map_err(|error| internal(format!("`ports` bitmap map is invalid: {error}")))?;
+        for port in old {
+            if !new.contains(port) {
+                ports.set(u32::from(*port), 0u8, 0).map_err(|error| {
+                    internal(format!(
+                        "failed to clear port {port} in the XDP filter: {error}"
+                    ))
+                })?;
+            }
+        }
+        for port in new {
+            if !old.contains(port) {
+                ports.set(u32::from(*port), 1u8, 0).map_err(|error| {
+                    internal(format!(
+                        "failed to add port {port} to the XDP filter: {error}"
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_protos(&mut self, old: &[u8], new: &[u8]) -> Result<(), ProbeError> {
+        if old.is_empty() && new.is_empty() {
+            return Ok(());
+        }
+        let map = self
+            .ebpf
+            .map_mut("protos")
+            .ok_or_else(|| internal("eBPF object is missing the `protos` map"))?;
+        let mut protos: Array<&mut MapData, u8> = Array::try_from(map)
+            .map_err(|error| internal(format!("`protos` bitmap map is invalid: {error}")))?;
+        for proto in old {
+            if !new.contains(proto) {
+                protos.set(u32::from(*proto), 0u8, 0).map_err(|error| {
+                    internal(format!(
+                        "failed to clear protocol {proto} in the XDP filter: {error}"
+                    ))
+                })?;
+            }
+        }
+        for proto in new {
+            if !old.contains(proto) {
+                protos.set(u32::from(*proto), 1u8, 0).map_err(|error| {
+                    internal(format!(
+                        "failed to add protocol {proto} to the XDP filter: {error}"
+                    ))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Detaches the XDP program. Dropping the backend afterwards closes the

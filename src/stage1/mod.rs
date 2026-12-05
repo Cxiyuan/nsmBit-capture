@@ -22,7 +22,9 @@
 
 pub mod cli;
 pub mod config;
+pub mod control;
 pub mod filter;
+pub mod hot;
 pub mod ids;
 pub mod journal;
 pub mod limits;
