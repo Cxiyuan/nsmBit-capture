@@ -466,9 +466,11 @@ jobs:
       - name: Build nsm-cap and nsm-capd
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
-      # The configured stats_path must be the file the daemon actually writes.
-      # The check is not weakened or skipped: a failure is a product blocker.
-      - name: Run custom stats_path check
+      # Configured stats_path (same fs), configured stats_path on a different
+      # device via tmpfs, and stats=true without stats_path deriving from
+      # output. The checks are not weakened or skipped: a failure is a product
+      # blocker.
+      - name: Run stats path checks
         run: |
           set -o pipefail
           umask 077
@@ -477,6 +479,8 @@ jobs:
             --nsm-cap "$PWD/target/debug/nsm-cap" \
             --artifacts "$PWD/artifacts" \
             --scenario stats-path \
+            --scenario stats-path-cross-fs \
+            --scenario stats-path-derived \
             --os-label "ubuntu-24.04-stats-path" 2>&1 | tee stage6-stats-path.log
 
       - name: Upload stats path evidence

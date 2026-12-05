@@ -43,9 +43,16 @@ Scenarios:
                       `POST /capture/start`. Expected to pass; a 400 here is a
                       product blocker, reported by the failing job, never
                       skipped.
-  stats-path          custom `stats_path` filename through the daemon. Expected
-                      to be used; a derived-only stats file is a product
-                      blocker, reported by the failing job, never skipped.
+  stats-path          configured `stats_path` is written directly with the
+                      session suffix (`custom-events.<id>.jsonl`); the session
+                      status, `.meta.json` and stats event session ids agree.
+  stats-path-cross-fs the same, with the stats file on a dedicated tmpfs (a
+                      different device from the pcapng): direct write, no hard
+                      link and no EXDEV.
+  stats-path-derived  `stats = true` without `stats_path` derives
+                      `foo.<id>.stats.jsonl` from the output (T-6-1). If the
+                      product rejects this, it is a blocker and the job stays
+                      red, never skipped.
 
 There is no skip path and no `continue-on-error`: a scenario that cannot run
 fails its job and leaves logs/JSON/evidence in the artifact directory.
@@ -171,6 +178,7 @@ def base_config(
     *,
     filter_expression=None,
     stats_path=None,
+    stats_without_path=False,
     snaplen=1500,
     duration=3600,
     stats_interval=1,
@@ -192,7 +200,22 @@ def base_config(
     if stats_path is not None:
         lines.append("stats = true")
         lines.append("stats_path = {}".format(toml_value(stats_path)))
+    elif stats_without_path:
+        lines.append("stats = true")
     return "\n".join(lines) + "\n"
+
+
+def session_suffixed_path(configured, session_id):
+    """Configured stats file with `.<session_id>` inserted before its extension."""
+    directory, name = os.path.split(configured)
+    stem, extension = os.path.splitext(name)
+    return os.path.join(directory, "{}.{}{}".format(stem, session_id, extension))
+
+
+def derived_stats_path(output, session_id):
+    """Stats name derived from output when no stats_path is configured."""
+    stem, _extension = os.path.splitext(output)
+    return "{}.{}.stats.jsonl".format(stem, session_id)
 
 
 def veth_config(
@@ -874,6 +897,12 @@ def assert_finished_session(meta_path, stats_path, expected_snaplen=None):
     check(
         meta["exit_reason"] in ("signal", "duration", "file_size", "disk_full", "completed", "error"),
         "unexpected exit_reason {!r}".format(meta["exit_reason"]),
+    )
+    check(
+        meta["files"]["stats_jsonl"] == stats_path,
+        "meta records stats_jsonl {!r}, but the session stats file is {!r}".format(
+            meta["files"]["stats_jsonl"], stats_path
+        ),
     )
     if expected_snaplen is not None:
         check(
@@ -1784,18 +1813,28 @@ def scenario_restart_sessions(context):
             first["output"].endswith("restart.{}.pcapng".format(first_id)),
             "output name is not restart.<id>.pcapng: {}".format(first["output"]),
         )
+        first_expected_stats = session_suffixed_path(stats_path, first_id)
+        check(
+            first["stats"] == first_expected_stats,
+            "stats path is {!r}, expected the configured file with the session suffix {!r}".format(
+                first["stats"], first_expected_stats
+            ),
+        )
         check(
             first["meta"].endswith("restart.{}.meta.json".format(first_id)),
             "meta name is not restart.<id>.meta.json: {}".format(first["meta"]),
         )
-        check(
-            first["stats"].endswith("restart.{}.stats.jsonl".format(first_id)),
-            "stats name is not restart.<id>.stats.jsonl: {}".format(first["stats"]),
-        )
         check(stat.S_ISREG(os.stat(first["meta"]).st_mode), "meta file is missing")
+        first_meta = read_json(first["meta"])
         check(
-            read_json(first["meta"])["session_id"] == first_id,
+            first_meta["session_id"] == first_id,
             "meta session_id differs from the file name",
+        )
+        check(
+            first_meta["files"]["stats_jsonl"] == first_expected_stats,
+            "meta records stats_jsonl {!r}, expected {!r}".format(
+                first_meta["files"]["stats_jsonl"], first_expected_stats
+            ),
         )
 
         send_frame(topology, context.scratch_path("r1-a.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
@@ -1809,6 +1848,12 @@ def scenario_restart_sessions(context):
         check(
             second_session["output"] != first["output"],
             "restart reused the old pcapng path",
+        )
+        check(
+            second_session["stats"] == session_suffixed_path(stats_path, second_id),
+            "new session stats path is {!r}, expected the configured file with the new session suffix".format(
+                second_session["stats"]
+            ),
         )
 
         # The old session must be finalised before/independently of the new
@@ -1968,10 +2013,10 @@ def scenario_stats_path(context):
     topology.create()
     config = context.scratch_path("stats-path.toml")
     output = context.scratch_path("stats-path.pcapng")
-    custom_stats = context.scratch_path("custom-events.jsonl")
+    configured = context.scratch_path("custom-events.jsonl")
     write_private_text(
         config,
-        base_config(topology.host_if, output, filter_expression="port=40000", stats_path=custom_stats),
+        base_config(topology.host_if, output, filter_expression="port=40000", stats_path=configured),
     )
     daemon = Daemon(context, "stats-path", config)
     daemon.start()
@@ -1979,24 +2024,184 @@ def scenario_stats_path(context):
         daemon.wait_ready()
         started = start_capture(daemon.socket_path)
         session = session_paths(started)
+        session_id = session["session_id"]
         wait_worker_stable(daemon.socket_path, started["worker_pid"])
-        send_frame(topology, context.scratch_path("s1.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
-        wait_packet_count(session["stats"], 1)
-        stopped = stop_capture(daemon.socket_path)
+        expected = session_suffixed_path(configured, session_id)
         check(
-            os.path.exists(custom_stats),
-            "the daemon ignored the configured stats_path {}; it only wrote the derived {} (session directory: {})".format(
-                custom_stats, session["stats"], os.listdir(os.path.dirname(output))
+            session["stats"] == expected,
+            "session stats path is {!r}, expected the configured file with the session suffix {!r}".format(
+                session["stats"], expected
             ),
         )
-        events = read_jsonl(custom_stats)
-        check(events and events[0]["event"] == "start", "custom stats file has no start event")
-        check(events[-1]["event"] == "stop", "custom stats file has no stop event")
         check(
-            all(event["session_id"] == session["session_id"] for event in events),
-            "custom stats session ids differ from the session",
+            not os.path.exists(configured),
+            "the daemon wrote the un-suffixed configured stats path {}; sessions must not mix".format(
+                configured
+            ),
         )
-        return {"stats_path": custom_stats}
+        send_frame(topology, context.scratch_path("s1.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
+        wait_packet_count(expected, 1)
+        stopped = stop_capture(daemon.socket_path)
+        assert_finished_session(stopped["session"]["meta"], expected)
+        check(os.path.isfile(expected), "session stats file {} is missing".format(expected))
+        assert_file_mode(expected, 0o600, "session stats file")
+        check(
+            os.stat(expected).st_nlink == 1,
+            "session stats file has link count {}; a direct write was expected".format(
+                os.stat(expected).st_nlink
+            ),
+        )
+        check("EXDEV" not in daemon.log(), "daemon log contains EXDEV")
+        events = read_jsonl(expected)
+        check(events and events[0]["event"] == "start", "session stats file has no start event")
+        check(events[-1]["event"] == "stop", "session stats file has no stop event")
+        check(
+            all(event["session_id"] == session_id for event in events),
+            "session stats events do not all carry the session id",
+        )
+        return {"stats_path": expected, "configured": configured}
+    finally:
+        daemon.stop()
+        topology.destroy()
+
+
+def scenario_stats_path_cross_fs(context):
+    topology = VethTopology(context, "s2", mtu=9000)
+    topology.create()
+    stats_dir = context.scratch_path("cross-fs-stats")
+    os.makedirs(stats_dir, mode=0o700, exist_ok=True)
+    mounted = False
+    config = context.scratch_path("stats-path-cross.toml")
+    output = context.scratch_path("stats-path-cross.pcapng")
+    configured = os.path.join(stats_dir, "cross-events.jsonl")
+    daemon = Daemon(context, "stats-path-cross", config)
+    try:
+        # A dedicated tmpfs makes the cross-filesystem property explicit and
+        # independent of the runner's /tmp layout.
+        run(["mount", "-t", "tmpfs", "-o", "size=16m", "tmpfs", stats_dir])
+        mounted = True
+        check(os.path.ismount(stats_dir), "{} is not a mount point".format(stats_dir))
+        write_private_text(
+            config,
+            base_config(
+                topology.host_if,
+                output,
+                filter_expression="port=40000",
+                stats_path=configured,
+            ),
+        )
+        daemon.start()
+        daemon.wait_ready()
+        started = start_capture(daemon.socket_path)
+        session = session_paths(started)
+        session_id = session["session_id"]
+        wait_worker_stable(daemon.socket_path, started["worker_pid"])
+        expected = session_suffixed_path(configured, session_id)
+        check(
+            session["stats"] == expected,
+            "session stats path is {!r}, expected {!r}".format(
+                session["stats"], expected
+            ),
+        )
+        send_frame(topology, context.scratch_path("s2.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
+        wait_packet_count(expected, 1)
+        stopped = stop_capture(daemon.socket_path)
+        assert_finished_session(stopped["session"]["meta"], expected)
+        check(os.path.isfile(expected), "cross-fs stats file {} is missing".format(expected))
+        assert_file_mode(expected, 0o600, "cross-fs stats file")
+        output_stat = os.stat(stopped["session"]["output"])
+        stats_stat = os.stat(expected)
+        check(
+            output_stat.st_dev != stats_stat.st_dev,
+            "output and stats are on the same device ({}); the cross-filesystem case was not exercised".format(
+                output_stat.st_dev
+            ),
+        )
+        check(
+            stats_stat.st_nlink == 1,
+            "cross-fs stats file has link count {}; a direct write (no hard link) was expected".format(
+                stats_stat.st_nlink
+            ),
+        )
+        check(
+            "EXDEV" not in daemon.log(),
+            "cross-filesystem stats_path failed with EXDEV:\n{}".format(daemon.log()),
+        )
+        events = read_jsonl(expected)
+        check(events and events[0]["event"] == "start", "cross-fs stats has no start event")
+        check(events[-1]["event"] == "stop", "cross-fs stats has no stop event")
+        check(
+            all(event["session_id"] == session_id for event in events),
+            "cross-fs stats events do not all carry the session id",
+        )
+        return {
+            "stats_path": expected,
+            "output_device": output_stat.st_dev,
+            "stats_device": stats_stat.st_dev,
+        }
+    finally:
+        daemon.stop()
+        topology.destroy()
+        if mounted:
+            run_quiet(["umount", stats_dir])
+
+
+def scenario_stats_path_derived(context):
+    """`stats = true` without `stats_path` must derive `foo.<id>.stats.jsonl`.
+
+    T-6-1 fixes the derived name next to the output. If the product rejects
+    this configuration instead, that is a blocker and the job stays red.
+    """
+    topology = VethTopology(context, "s3", mtu=9000)
+    topology.create()
+    config = context.scratch_path("stats-path-derived.toml")
+    output = context.scratch_path("stats-path-derived.pcapng")
+    write_private_text(
+        config,
+        base_config(
+            topology.host_if,
+            output,
+            filter_expression="port=40000",
+            stats_without_path=True,
+        ),
+    )
+    daemon = Daemon(context, "stats-path-derived", config)
+    daemon.start()
+    try:
+        daemon.wait_ready()
+        status_code, payload = api_json(daemon.socket_path, "POST", API + "/capture/start")
+        check(
+            status_code == 200,
+            "stats = true without stats_path must derive the stats file from output; "
+            "capture/start returned HTTP {}: {}".format(
+                status_code, json.dumps(payload)[:1000]
+            ),
+        )
+        check(payload["state"] == "running", "derived stats start did not reach running: {}".format(payload))
+        session = session_paths(payload)
+        session_id = session["session_id"]
+        expected = derived_stats_path(output, session_id)
+        check(
+            session["stats"] == expected,
+            "session stats path is {!r}, expected the output-derived {!r}".format(
+                session["stats"], expected
+            ),
+        )
+        wait_worker_stable(daemon.socket_path, payload["worker_pid"])
+        send_frame(topology, context.scratch_path("s3.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
+        wait_packet_count(expected, 1)
+        stopped = stop_capture(daemon.socket_path)
+        assert_finished_session(stopped["session"]["meta"], expected)
+        check(os.path.isfile(expected), "derived stats file {} is missing".format(expected))
+        assert_file_mode(expected, 0o600, "derived stats file")
+        events = read_jsonl(expected)
+        check(events and events[0]["event"] == "start", "derived stats has no start event")
+        check(events[-1]["event"] == "stop", "derived stats has no stop event")
+        check(
+            all(event["session_id"] == session_id for event in events),
+            "derived stats events do not all carry the session id",
+        )
+        return {"stats_path": expected}
     finally:
         daemon.stop()
         topology.destroy()
@@ -2013,6 +2218,8 @@ SCENARIOS = {
     "compat-alias": scenario_compat_alias,
     "multiport": scenario_multiport,
     "stats-path": scenario_stats_path,
+    "stats-path-cross-fs": scenario_stats_path_cross_fs,
+    "stats-path-derived": scenario_stats_path_derived,
 }
 
 
