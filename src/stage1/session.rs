@@ -76,9 +76,6 @@ struct Config {
     /// foreground CLI generates a random UUID; `nsm-capd` passes the identifier
     /// that is also part of the session file names.
     session_id: String,
-    /// Additional hard-link aliases for the stats journal (daemon sessions
-    /// only): the configured `stats_path` and its session-suffixed name.
-    stats_aliases: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,29 +421,20 @@ fn build_config(
 
     let base_stats = resolve_stats(args, explicit, file, &output, &base_meta_path)?;
 
-    let (output, meta_path, stats_json, stats_aliases) = if args.daemon_session {
+    let (output, meta_path, stats_json) = if args.daemon_session {
         // Daemon sessions get a unique file set. The pcapng/meta names come
-        // from the configured output; stats are canonical under the output
-        // stem so status/meta stay consistent, with the configured
-        // `stats_path` (and its session-suffixed form) as hard-link aliases.
+        // from the configured output; the stats journal is written directly to
+        // the configured `stats_path` with the session suffix (or derived from
+        // output only when no stats_path is configured). No hard link is used,
+        // so stats may live on a different filesystem.
         let named_output = hot::session_output_path(&output, &session_id);
         let meta_path = SessionInfo::meta_path_for(&named_output);
-        let canonical_stats = base_stats
+        let stats_json = base_stats
             .as_ref()
-            .map(|_| hot::session_stats_path(None, &output, &session_id));
-        let mut aliases = Vec::new();
-        if let Some(configured) = base_stats.as_ref() {
-            let suffixed = hot::session_stats_path(Some(configured), &output, &session_id);
-            if Some(&suffixed) != canonical_stats.as_ref() {
-                aliases.push(suffixed);
-            }
-            if Some(configured) != canonical_stats.as_ref() && !aliases.contains(configured) {
-                aliases.push(configured.clone());
-            }
-        }
-        (named_output, meta_path, canonical_stats, aliases)
+            .map(|configured| hot::session_stats_path(Some(configured), &output, &session_id));
+        (named_output, meta_path, stats_json)
     } else {
-        (output, base_meta_path, base_stats, Vec::new())
+        (output, base_meta_path, base_stats)
     };
 
     let filter = resolve_filter(args, explicit, file)?;
@@ -466,7 +454,6 @@ fn build_config(
         set_promisc: !args.no_promisc,
         multi_port: false,
         session_id,
-        stats_aliases,
     })
 }
 
@@ -642,50 +629,6 @@ fn output_parent(output: &Path) -> &Path {
     }
 }
 
-/// Points a configured `stats_path` alias at the session's canonical stats
-/// file with a hard link.
-///
-/// The canonical session file stays unique (`foo.<id>.stats.jsonl`); the alias
-/// only mirrors the same inode, so a restart never mixes two sessions and the
-/// operator's configured path still exists while the session runs. An alias
-/// from the previous session is replaced, never followed.
-fn link_stats_alias(alias: &Path, canonical: &Path) -> Result<(), ProbeError> {
-    if alias == canonical {
-        return Ok(());
-    }
-    match std::fs::symlink_metadata(alias) {
-        Ok(metadata) => {
-            if metadata.is_dir() {
-                return Err(io_error(format!(
-                    "stats alias {} is a directory; choose a file path",
-                    alias.display()
-                )));
-            }
-            std::fs::remove_file(alias).map_err(|error| {
-                io_error(format!(
-                    "cannot replace the previous stats alias {}: {error}",
-                    alias.display()
-                ))
-            })?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(io_error(format!(
-                "cannot inspect the stats alias {}: {error}",
-                alias.display()
-            )));
-        }
-    }
-    std::fs::hard_link(canonical, alias).map_err(|error| {
-        io_error(format!(
-            "cannot link the configured stats path {} to the session stats file {}: {error}; \
-             the configured stats directory must be on the same filesystem",
-            alias.display(),
-            canonical.display()
-        ))
-    })
-}
-
 fn ensure_output_directory(config: &Config) -> Result<(), ProbeError> {
     let parent = output_parent(&config.output);
     if !parent.is_dir() {
@@ -797,18 +740,6 @@ fn run_session(
             return Err(error);
         }
     };
-
-    if let Some(canonical) = config.stats_json.as_ref() {
-        for alias in &config.stats_aliases {
-            if let Err(error) = link_stats_alias(alias, canonical) {
-                drop(journal);
-                let _ = std::fs::remove_file(canonical);
-                publish_abort_meta(&info, &stats, start_wall, &error);
-                abort_setup(Some(writer), &mut backend);
-                return Err(error);
-            }
-        }
-    }
 
     let start_error = match journal.as_mut() {
         Some(journal) => journal

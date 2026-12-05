@@ -568,10 +568,12 @@ pub fn session_meta_path(output: &Path, session_id: &str) -> PathBuf {
 
 /// Stats filename for a daemon session.
 ///
-/// The canonical name is derived from the pcapng output (`foo.<id>.stats.jsonl`)
-/// so the status/meta contract stays stable. A configured `stats_path` keeps
-/// its directory and filename plus the session suffix as an alias:
-/// `custom-events.jsonl` -> `custom-events.<id>.jsonl`.
+/// A configured `stats_path` keeps its directory and filename, with the
+/// session suffix inserted before the final extension:
+/// `custom-events.jsonl` -> `custom-events.<id>.jsonl`. The journal is written
+/// directly there (no hard link), so the stats directory may be on another
+/// filesystem. Only when no `stats_path` is configured is the name derived
+/// from the pcapng output (`foo.<id>.stats.jsonl`).
 pub fn session_stats_path(
     configured: Option<&Path>,
     output_base: &Path,
