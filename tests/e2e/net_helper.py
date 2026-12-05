@@ -20,6 +20,8 @@ MARKER = b"NSMB"
 MARKED_MARKER = b"NSMBT"
 ETH_P_ALL = 0x0003
 ETH_P_8021Q = 0x8100
+SOL_PACKET = getattr(socket, "SOL_PACKET", 263)
+PACKET_AUXDATA = getattr(socket, "PACKET_AUXDATA", 8)
 
 
 def write_json(path, payload):
@@ -315,6 +317,27 @@ def recv_marked(args):
     return 1
 
 
+def vlan_auxdata(ancdata):
+    """Return (tci, tpid) when the kernel moved a VLAN tag into auxdata.
+
+    AF_PACKET taps after the receive path has untagged a VLAN frame; the tag is
+    supplied as PACKET_AUXDATA metadata (`struct tpacket_auxdata`). A
+    VLAN-aware engine reconstructs the original frame from this metadata. None
+    means no tag was present (or the tag stayed in the data).
+    """
+    for level, kind, data in ancdata:
+        if level != SOL_PACKET or kind != PACKET_AUXDATA or len(data) < 20:
+            continue
+        # tp_status, tp_len, tp_snaplen, tp_mac, tp_net, tp_vlan_tci,
+        # tp_vlan_tpid
+        _status, _length, _snaplen, _mac, _net, tci, tpid = struct.unpack(
+            "IIIHHHH", data[:20]
+        )
+        if tpid != 0 or tci != 0:
+            return tci, (tpid or ETH_P_8021Q)
+    return None
+
+
 def kernel_timestamp_ns(ancdata):
     """Return the SO_TIMESTAMPNS/SCM_TIMESTAMPNS value from recvmsg ancdata.
 
@@ -355,6 +378,12 @@ def receive_stream(args):
         timestamp_mode = "kernel-realtime-ns"
     except OSError:
         pass
+    auxdata_enabled = False
+    try:
+        sock.setsockopt(SOL_PACKET, PACKET_AUXDATA, 1)
+        auxdata_enabled = True
+    except OSError:
+        pass
 
     frames_handle = None
     if args.frames_out:
@@ -380,10 +409,12 @@ def receive_stream(args):
 
     try:
         while len(records) < args.count and time.monotonic() < deadline:
+            ancdata = []
             try:
                 if timestamp_mode.startswith("kernel"):
                     frame, ancdata, _flags, address = sock.recvmsg(
-                        65535, socket.CMSG_SPACE(16)
+                        65535,
+                        socket.CMSG_SPACE(16) + socket.CMSG_SPACE(20),
                     )
                     arrival = kernel_timestamp_ns(ancdata)
                     if arrival is None:
@@ -409,6 +440,14 @@ def receive_stream(args):
                 other_packet_type += 1
                 continue
 
+            vlan = vlan_auxdata(ancdata) if auxdata_enabled and ancdata else None
+            if vlan is not None and len(frame) >= 12:
+                tci, tpid = vlan
+                # Reconstruct the tag the receive path moved into metadata so
+                # the recorded frame is byte-identical to the product's veth
+                # payload (Ethernet + tag + rest).
+                frame = frame[:12] + struct.pack(">HH", tpid, tci) + frame[12:]
+
             digest = hashlib.sha256(frame).hexdigest()
             records.append(
                 {
@@ -417,6 +456,7 @@ def receive_stream(args):
                     "sha256": digest,
                     "arrival_ns": arrival,
                     "packet_type": address[2],
+                    "vlan_restored": vlan is not None,
                 }
             )
             if frames_handle is not None:
