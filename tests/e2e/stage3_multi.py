@@ -1083,13 +1083,23 @@ def _write_failure_isolation_case(context):
         # B must stop itself; the multi-port process must stay alive for A.
         # The journal can still append inside its already-allocated page, so
         # the failure appears when the next stats event needs a fresh page.
+        # A running meta marker already exists at the final path, so wait for
+        # the terminal status/error document instead of mere file existence.
         def port_b_finished():
             if capture.process.poll() is not None:
                 raise Failure(
                     "the multi-port capture exited with code {} before the "
                     "failing port wrote its meta:\n{}".format(
                         capture.process.returncode, capture.log()))
-            return os.path.isfile(meta_path(output_b))
+            path = meta_path(output_b)
+            if not os.path.isfile(path):
+                return False
+            try:
+                meta = json.loads(base.read_text(path))
+            except (OSError, json.JSONDecodeError):
+                return False
+            return (meta.get("status") == "finished"
+                    and meta.get("exit_reason") == "error")
 
         wait_until(
             port_b_finished, 60,
