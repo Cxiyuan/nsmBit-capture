@@ -148,6 +148,7 @@ MARKER = b"S4"
 class Context:
     def __init__(self, args):
         self.probe = os.path.abspath(args.nsmbit)
+        self.probe_style = "subcommand"
         self.artifacts = os.path.abspath(args.artifacts)
         self.os_label = args.os_label
         self.build_label = args.build_label
