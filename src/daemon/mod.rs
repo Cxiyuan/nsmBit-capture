@@ -679,12 +679,9 @@ fn build_session_record(effective: &Effective, session_id: &str) -> SessionRecor
                 session_id: session_id.to_string(),
                 output: hot::session_output_path(&port.output, session_id),
                 meta: hot::session_meta_path(&port.output, session_id),
-                stats: port
-                    .stats
-                    .as_ref()
-                    .map(|configured| {
-                        hot::session_stats_path(Some(configured), &port.output, session_id)
-                    }),
+                stats: port.stats.as_ref().map(|configured| {
+                    hot::session_stats_path(Some(configured), &port.output, session_id)
+                }),
             },
         })
         .collect();
