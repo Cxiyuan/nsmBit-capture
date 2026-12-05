@@ -515,9 +515,10 @@ fn resource_monitor(active: Arc<AtomicUsize>, ports: Vec<MonitorPort>, stats_int
             let mut min_free = None;
             for port in &ports {
                 if let Ok(space) = limits::disk_space(&port.parent) {
+                    let candidate = space.free_bytes;
                     min_free = Some(match min_free {
-                        Some(current: u64) => current.min(space.free_bytes),
-                        None => space.free_bytes,
+                        Some(current) => current.min(candidate),
+                        None => candidate,
                     });
                 }
             }
