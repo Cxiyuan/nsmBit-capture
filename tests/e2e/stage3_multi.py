@@ -1323,7 +1323,8 @@ def run_sustained_rss_case(context, tag, rings):
                         "sustained senders did not finish within 120s")
                 time.sleep(RSS_SAMPLE_INTERVAL_SECONDS)
             elapsed = time.monotonic() - started
-            for index, (process, handle, log_path) in enumerate(handles):
+            for index, process in enumerate(senders):
+                handle, log_path = handles[index]
                 try:
                     code = process.wait(timeout=30)
                 finally:
