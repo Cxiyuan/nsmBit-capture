@@ -10,7 +10,7 @@
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -180,6 +180,13 @@ pub fn ensure_writable_target(path: &Path, label: &str) -> Result<(), ProbeError
 ///
 /// The existing file is opened for writing *without* truncation, so the check
 /// never changes its contents or size.
+///
+/// A file created by a privileged capture (for example `root:root 0600` from
+/// `sudo nsmbit capture`) is intentionally rejected when `--check-config` runs
+/// as another user: the runtime journal would fail the same way. The error
+/// names the ownership mismatch and tells the operator to run the check with
+/// the same privileges as the capture. The check never silently relaxes a
+/// genuinely unwritable path just because its parent directory is writable.
 pub fn ensure_stats_target(path: &Path) -> Result<(), ProbeError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -212,10 +219,27 @@ pub fn ensure_stats_target(path: &Path) -> Result<(), ProbeError> {
                 .open(path)
                 .map(|_| ())
                 .map_err(|error| {
-                    usage(format!(
-                        "stats path {} is not writable: {error}",
-                        path.display()
-                    ))
+                    let owner_uid = metadata.uid();
+                    // SAFETY: geteuid() has no preconditions and only reads the
+                    // process credential.
+                    let current_uid = unsafe { libc::geteuid() };
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        && owner_uid != current_uid
+                    {
+                        usage(format!(
+                            "stats path {} is not writable by the current user (owner uid {owner_uid}, \
+                             current uid {current_uid}); run --check-config with the same privileges as \
+                             capture (for example sudo), because the stats journal must open the exact \
+                             file for writing",
+                            path.display()
+                        ))
+                    } else {
+                        usage(format!(
+                            "stats path {} is not writable: {error}; make it writable by the capture \
+                             user or choose another stats path",
+                            path.display()
+                        ))
+                    }
                 })
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

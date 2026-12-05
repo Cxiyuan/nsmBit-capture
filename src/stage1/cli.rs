@@ -50,7 +50,10 @@ CONFIG FILE
   --config file supplies them. --check-config validates the effective settings
   (syntax, ranges, filter and path writability) without attaching XDP,
   requiring root, or creating pcapng/meta/stats files. It reports config_ok
-  and exits 0 when the configuration is usable.
+  and exits 0 when the configuration is usable. An existing stats_path owned
+  by another user (for example root:root 0600 from a sudo capture) is reported
+  as an ownership mismatch; run --check-config with the same privileges as
+  capture (for example sudo) so the check matches the capture process.
 
 MULTI-INTERFACE
   Add one [[capture]] table per mirror port (iface and output are mandatory;

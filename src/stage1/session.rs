@@ -31,9 +31,9 @@ use super::meta::{CaptureStats, SessionInfo};
 use super::RingBufferObject;
 use crate::backend::aya_backend::AyaBackend;
 use crate::capture::{
-    check_interface, check_kernel, install_signal_handlers, monotonic_timestamp_ns, require_root,
-    resource_stop_kind, stop_requested, wall_clock_offset_ns, POLL_SLICE, STOP_KIND_CPU,
-    STOP_KIND_DISK, STOP_KIND_MEMORY,
+    check_interface, check_kernel, install_signal_handlers, monotonic_timestamp_ns,
+    request_resource_stop, require_root, resource_stop_kind, stop_requested, wall_clock_offset_ns,
+    POLL_SLICE, STOP_KIND_CPU, STOP_KIND_DISK, STOP_KIND_MEMORY,
 };
 use crate::error::{interface, io as io_error, usage, ProbeError};
 use crate::model::{
@@ -59,6 +59,12 @@ struct Config {
     reserve_size: Option<u64>,
     stats_interval: Duration,
     set_promisc: bool,
+    /// True when this session is one port of a multi-port run.
+    ///
+    /// Multi-port RSS breaches must use the same `resource_limit` contract as
+    /// the aggregate monitor; the single-port path keeps its stage-1
+    /// `error` contract (covered by the stage-1 RSS test).
+    multi_port: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +305,7 @@ fn build_config(
         reserve_size,
         stats_interval: Duration::from_secs(stats_interval),
         set_promisc: !args.no_promisc,
+        multi_port: false,
     })
 }
 
@@ -1014,11 +1021,24 @@ fn capture_loop(
 
             if let Some(rss) = limits::read_rss_bytes() {
                 if rss > limits::MEMORY_LIMIT_BYTES {
-                    return Err(io_error(format!(
-                        "resident memory {} exceeds the {} hard limit; stopping the capture",
+                    let message = format!(
+                        "resident memory {} exceeds the {} hard limit",
                         limits::format_bytes(rss),
                         limits::format_bytes(limits::MEMORY_LIMIT_BYTES)
-                    )));
+                    );
+                    if config.multi_port {
+                        // Multi-port: use the same resource_limit contract as
+                        // the aggregate monitor instead of a generic error.
+                        // Stopping all ports is requested so every port
+                        // finalises with the same reason.
+                        eprintln!("warning: {message}; stopping all capture ports safely");
+                        request_resource_stop(STOP_KIND_MEMORY);
+                        return Ok(ExitReason::ResourceLimit);
+                    }
+                    // Single-port keeps the stage-1 contract: an explanatory
+                    // error and `exit_reason: error` (covered by the rss-guard
+                    // test). Changing it would be a separate contract change.
+                    return Err(io_error(format!("{message}; stopping the capture")));
                 }
             }
         }

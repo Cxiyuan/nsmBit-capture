@@ -53,6 +53,10 @@ ring_buffer = "64MB"
 # Structured .stats.jsonl event stream for the analysis engine.
 # Set stats = true and give stats_path to enable it; both keys are optional.
 # stats = true requires stats_path, and stats = false must not set stats_path.
+# --check-config opens an existing stats file without truncating it. If the
+# file belongs to another user (for example root:root 0600 from a sudo
+# capture), run --check-config with the same privileges as capture (sudo);
+# otherwise it exits 2 with an ownership hint instead of reporting config_ok.
 stats = false
 #stats_path = "/var/tmp/mirror.stats.jsonl"
 
