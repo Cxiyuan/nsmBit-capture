@@ -68,9 +68,13 @@ Scenarios:
                        shutdown_queue_dropped; the per-engine sum equals
                        passed exactly.
   enetdown-recovery    an administratively down engine veth is transient:
-                       one probe frame is send_errors, the path stays enabled,
-                       and after `ip link set up` the same process delivers
-                       again; only ENODEV/ENXIO permanently disable a path.
+                       the probe frame is send_errors and the path stays
+                       enabled. A bounded warm-up phase observes the actual
+                       recovery point (the first post-up frame may also race
+                       the transition and is still counted, never silent);
+                       after recovery the same process delivers the asserted
+                       batch in full. Only ENODEV/ENXIO permanently disable a
+                       path.
   shutdown-backlog     64MB ring filled while the consumer is frozen, then
                        SIGTERM+SIGCONT with a slow output device: captured +
                        kernel drops + shutdown_drops is exact, and every
@@ -3302,8 +3306,20 @@ def scenario_fatal_classification(context):
 
 
 def scenario_enetdown_recovery(context):
+    """ENETDOWN is transient; a later frame after link-up is delivered.
+
+    The first frame after `ip link set up` can still race the link transition
+    and be counted as send_errors (observed on GitHub's veth, never silent).
+    The test therefore proves recovery with an explicit warm-up phase: a
+    bounded number of warm-up frames is sent, each observed on a dedicated
+    suricata receiver, and the recovery point is the first one that arrives.
+    Only after that point does the asserted batch run, and both engines must
+    receive all of it. The exact per-engine accounting still includes every
+    warm-up attempt, so nothing is excused or hidden.
+    """
     scenario = Scenario(context, "s4ed")
     tag = "s4ed-enetdown"
+    warmup_limit = 3
     try:
         scenario.create_all()
         destination = mac_bytes(base.HOST_MAC)
@@ -3317,17 +3333,17 @@ def scenario_enetdown_recovery(context):
         probe = udp_ipv4_frame(
             destination, source, IN_SRC, IN_DST, 41000, 42000,
             payload_for("EDP", 99, 48))
-        last = [
+        asserted = [
             udp_ipv4_frame(
                 destination, source, IN_SRC, IN_DST, 41000, 42000,
                 payload_for("EDB", sequence, 48))
             for sequence in range(10)
         ]
-        zeek_expected = first + [probe] + last
-        suricata_expected = first + last
-        receivers = [
-            scenario.start_receiver(0, len(zeek_expected), tag),
-            scenario.start_receiver(1, len(suricata_expected), tag),
+        phase1 = [
+            scenario.start_receiver(
+                0, len(first), tag + "-phase1"),
+            scenario.start_receiver(
+                1, len(first), tag + "-phase1"),
         ]
         output = context.art("{}.pcapng".format(tag))
         stats = context.art("{}.stats.jsonl".format(tag))
@@ -3339,11 +3355,14 @@ def scenario_enetdown_recovery(context):
         scenario.capture.wait_startup(30)
         scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
         send_frames_from_mirror(context, scenario.mirror, first, tag, 0.0)
+        for receiver in phase1:
+            code = receiver.wait(60)
+            check(code == 0,
+                  "{}: first-batch receiver failed:\n{}".format(
+                      tag, receiver.log()))
         wait_for_capture_packets(scenario.capture, len(first), 30)
-        # `veth_stats sent` is the sum over both engines; reaching 2*len(first)
-        # means the whole first batch really left both sender threads, so the
-        # next frame is the only one in flight when the link goes down.
         wait_for_veth_sent(scenario.capture, len(first) * 2, 30)
+
         run(["ip", "link", "set", "dev", "nsmbit-suricata", "down"])
         send_frames_from_mirror(context, scenario.mirror, [probe], tag, 0.0)
         wait_for_capture_log(
@@ -3356,21 +3375,68 @@ def scenario_enetdown_recovery(context):
             output_text = run(
                 ["ip", "-o", "link", "show", "dev", "nsmbit-suricata"]).stdout
             # Administrative UP alone is not enough: require LOWER_UP so the
-            # next batch cannot be sent into a carrier-down veth and silently
-            # counted as sent without reaching the peer.
+            # asserted batch cannot be sent into a carrier-down veth.
             return "UP" in output_text and "LOWER_UP" in output_text
 
         wait_until(carrier_up, 15, "suricata veth to come back up")
-        send_frames_from_mirror(context, scenario.mirror, last, tag, 0.0)
-        for receiver in receivers:
+
+        warmups = []
+        warmup_failures = 0
+        recovered = False
+        for attempt in range(1, warmup_limit + 1):
+            warmup = udp_ipv4_frame(
+                destination, source, IN_SRC, IN_DST, 41000, 42000,
+                payload_for("EDW", attempt, 48))
+            warm_tag = "{}-warm{}".format(tag, attempt)
+            warm_receiver = scenario.start_receiver(
+                1, 1, warm_tag, timeout=5, allow_timeout=True)
+            send_frames_from_mirror(
+                context, scenario.mirror, [warmup], warm_tag, 0.0)
+            code = warm_receiver.wait(15)
+            check(code == 0,
+                  "{}: warm-up receiver failed:\n{}".format(
+                      tag, warm_receiver.log()))
+            warmups.append(warmup)
+            if stage1.read_json(warm_receiver.receiver_json).get(
+                    "received") == 1:
+                recovered = True
+                break
+            warmup_failures += 1
+        check(
+            recovered,
+            "{}: suricata did not deliver any of {} warm-up frames after the "
+            "link came back; the transient did not recover:\n{}".format(
+                tag, warmup_limit, scenario.capture.log()),
+        )
+        attempts = len(warmups)
+        # Drain everything sent so far before the phase-2 receivers bind: a
+        # straggling warm-up copy must not be counted as part of the asserted
+        # batch.
+        before_asserted = len(first) + 1 + attempts
+        wait_for_capture_packets(scenario.capture, before_asserted, 30)
+        sent_before_asserted = (
+            len(first) * 2 + 1 + attempts + (attempts - warmup_failures))
+        wait_for_veth_sent(scenario.capture, sent_before_asserted, 30)
+
+        phase2 = [
+            scenario.start_receiver(
+                0, len(asserted), tag + "-phase2"),
+            scenario.start_receiver(
+                1, len(asserted), tag + "-phase2"),
+        ]
+        send_frames_from_mirror(
+            context, scenario.mirror, asserted, tag + "-asserted", 0.0)
+        for receiver in phase2:
             code = receiver.wait(60)
             check(code == 0,
-                  "{}: receiver failed:\n{}".format(tag, receiver.log()))
-        total = len(zeek_expected)
+                  "{}: post-recovery receiver failed:\n{}".format(
+                      tag, receiver.log()))
+
+        total = before_asserted + len(asserted)
         wait_for_capture_packets(scenario.capture, total, 30)
         wait_for_veth_evaluated(scenario.capture, total, 30)
         wait_for_veth_sent(
-            scenario.capture, len(zeek_expected) + len(suricata_expected), 30)
+            scenario.capture, total * 2 - 1 - warmup_failures, 30)
         code, log = finish_capture(scenario.capture, tag, 60)
         check(code == 0, "{}: capture exited {}:\n{}".format(tag, code, log))
         check("stays enabled until the interface recovers" in log,
@@ -3395,34 +3461,49 @@ def scenario_enetdown_recovery(context):
         check("disabling this engine path" not in log,
               "{}: a transient ENETDOWN permanently disabled the suricata "
               "path:\n{}".format(tag, log))
-        check(int(suricata["send_errors"]) == 1,
-              "{}: suricata send_errors is {}, expected exactly the one probe "
-              "frame sent while the veth was down".format(
-                  tag, suricata.get("send_errors")))
-        check(int(suricata["sent"]) == len(suricata_expected),
-              "{}: suricata sent {} after recovery, expected {}".format(
-                  tag, suricata.get("sent"), len(suricata_expected)))
+        # The probe frame plus every warm-up that did not arrive are the only
+        # send errors; the asserted batch and the healthy engine have none.
+        check(int(suricata["send_errors"]) == 1 + warmup_failures,
+              "{}: suricata send_errors is {}, expected 1 probe + {} warm-up "
+              "failures; counters: {}".format(
+                  tag, suricata.get("send_errors"), warmup_failures, suricata))
+        expected_suricata_sent = (
+            len(first) + (attempts - warmup_failures) + len(asserted))
+        check(int(suricata["sent"]) == expected_suricata_sent,
+              "{}: suricata sent {}, expected {} (first + delivered warm-ups "
+              "+ asserted)".format(
+                  tag, suricata.get("sent"), expected_suricata_sent))
+        check(int(zeek["sent"]) == total,
+              "{}: the healthy engine sent {} of {} frames".format(
+                  tag, zeek.get("sent"), total))
         for key in ("engine_failed_skipped", "shutdown_queue_dropped",
                     "queue_dropped", "mtu_errors", "shutdown_skipped"):
             check(int(suricata[key]) == 0,
                   "{}: suricata {} is {}, expected 0".format(
                       tag, key, suricata.get(key)))
         assert_engine_conservation(engines, total, tag)
-        assert_receiver_matches(receivers[0], zeek_expected, tag + "-zeek")
+        assert_receiver_matches(phase1[0], first, tag + "-phase1-zeek")
+        assert_receiver_matches(phase1[1], first, tag + "-phase1-suricata")
         assert_receiver_matches(
-            receivers[1], suricata_expected, tag + "-suricata")
-        assert_pcapng_frames(output, zeek_expected, label=tag)
+            phase2[0], asserted, tag + "-phase2-zeek")
+        assert_receiver_matches(
+            phase2[1], asserted, tag + "-phase2-suricata")
+        assert_pcapng_frames(
+            output, first + [probe] + warmups + asserted, label=tag)
         assert_meta_and_stats(
             output, stats, total,
             "native" if "mode=native" in log else "generic",
             scenario.mirror.host_if,
         )
         return {
-            "sent_while_down_probe": 1,
-            "send_errors": 1,
+            "probe_send_errors": 1,
+            "warmup_attempts": attempts,
+            "warmup_failures_at_recovery_boundary": warmup_failures,
+            "send_errors": int(suricata["send_errors"]),
             "path_state": "ok after recovery",
-            "zeek_received": len(zeek_expected),
-            "suricata_received": len(suricata_expected),
+            "zeek_sent": int(zeek["sent"]),
+            "suricata_sent": int(suricata["sent"]),
+            "asserted_batch": len(asserted),
             "frames_total": total,
         }
     finally:
@@ -3454,7 +3535,7 @@ def scenario_shutdown_backlog(context):
         marker = b"NSMBSB"
         payload = marker + bytes(
             index & 0xFF
-            for index in range(frame_len - 14 - 2 - len(marker)))
+            for index in range(frame_len - 14 - len(marker)))
         frame = destination + source + struct.pack(">H", 0x88B5) + payload
         check(len(frame) == frame_len,
               "internal: backlog frame is {} bytes".format(len(frame)))
