@@ -1484,9 +1484,21 @@ def _pcapng_write_isolation_case(context):
         check(code == 5,
               "the multi-port capture exited {}, expected 5 after one port's "
               "pcapng write failed:\n{}".format(code, log))
-        check("error: capture port {}".format(topology_b.host_if) in log,
-              "the pcapng write failure does not name the failing port:\n{}".format(
-                  log))
+        # Runtime port failures finalise with a per-port capture_complete and
+        # the multi-port summary counts them under failed=1; only setup
+        # failures use the `error: capture port ...` pre-flight line. Tie the
+        # failure to this port by its output path and preserved packet count.
+        summary_b = summary_for_output(log, output_b)
+        check(summary_b is not None,
+              "the pcapng write failure has no capture_complete line for {}:\n{}".format(
+                  output_b, log))
+        check(summary_b.get("reason") == "error",
+              "the failing port's capture_complete reason is {!r}, expected "
+              "error:\n{}".format(summary_b.get("reason"), log))
+        check(summary_b.get("packets") == str(packets_b),
+              "the failing port's summary packets {!r} differ from the "
+              "preserved pcapng packets {}".format(
+                  summary_b.get("packets"), packets_b))
         check("failed to write packet to {}".format(output_b) in log,
               "the pcapng write failure does not name the output file:\n{}".format(
                   log))
