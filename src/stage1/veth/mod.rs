@@ -244,10 +244,16 @@ impl VethPlan {
         }))
     }
 
-    /// MTU required to carry a `snaplen`-byte Ethernet frame with up to two
-    /// VLAN/QinQ tags: 14 (Ethernet) + 8 (QinQ) = 22 bytes of L2 overhead.
+    /// MTU required to carry a `snaplen`-byte Ethernet frame.
+    ///
+    /// `packet_snd` accepts a raw frame up to `dev->mtu + dev->hard_header_len`
+    /// (14 bytes for Ethernet), so the conservative requirement is
+    /// `snaplen - 14`. VLAN/QinQ tags are already part of the `snaplen` frame
+    /// bytes; using the full 14-byte overhead (rather than subtracting the
+    /// 22-byte QinQ header) keeps 9000-byte frames from being refused by a veth
+    /// that can actually carry them and matches the kernel's own bound.
     pub fn required_mtu(snaplen: u32) -> u32 {
-        snaplen.saturating_sub(22)
+        snaplen.saturating_sub(14)
     }
 
     /// One-line description for `config_ok` output.

@@ -285,7 +285,10 @@ impl VethHandle {
         }
 
         let truncated = orig_len > frame.len() as u32;
-        let live = self.engines.iter().any(|engine| engine.sender.is_some());
+        let live = self
+            .engines
+            .iter()
+            .any(|engine| engine.sender.is_some() && !engine.state.failed());
         if !live {
             for engine in &self.engines {
                 engine
@@ -304,26 +307,30 @@ impl VethHandle {
                     .truncated_frames
                     .fetch_add(1, Ordering::Relaxed);
             }
-            match &engine.sender {
-                None => {
-                    engine
-                        .state
-                        .engine_failed_skipped
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Some(sender) => {
-                    let frame = Frame {
-                        t0_ns,
-                        bytes: Arc::clone(&bytes),
-                    };
-                    match sender.try_send(frame) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            engine.state.queue_dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(TrySendError::Disconnected(_)) => {
-                            engine.state.queue_dropped.fetch_add(1, Ordering::Relaxed);
-                        }
+            // A failed sender thread keeps draining until it is disconnected,
+            // so a frame accepted here before the failure becomes visible is
+            // still consumed and counted. Once `failed` is set, do not enqueue:
+            // account the frame as `engine_failed_skipped` instead, closing the
+            // "successfully queued but never counted" race.
+            if engine.sender.is_none() || engine.state.failed() {
+                engine
+                    .state
+                    .engine_failed_skipped
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if let Some(sender) = &engine.sender {
+                let frame = Frame {
+                    t0_ns,
+                    bytes: Arc::clone(&bytes),
+                };
+                match sender.try_send(frame) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        engine.state.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        engine.state.queue_dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -849,16 +856,32 @@ fn engine_sender(
 ) {
     let raw = fd.as_raw_fd();
     let mut warned = false;
+    let mut fatal = false;
 
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(frame) => match transmit(raw, ifindex, &frame, &state, &mut warned) {
-                SendStatus::Sent | SendStatus::Dropped => {}
-                SendStatus::Fatal => {
-                    discard_queue(&receiver, &state);
-                    return;
+            Ok(frame) => {
+                if fatal {
+                    // A fatal send disables the path, but the channel may still
+                    // contain frames that were accepted before `failed` became
+                    // visible. Consume them and account them explicitly; never
+                    // leave a queued frame uncounted.
+                    state
+                        .shutdown_queue_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
-            },
+                match transmit(raw, ifindex, &frame, &state, &mut warned) {
+                    SendStatus::Sent | SendStatus::Dropped => {}
+                    SendStatus::Fatal => {
+                        // Keep draining until the producers drop their senders
+                        // (or shutdown stops the process). `ingest` stops
+                        // enqueueing once `failed` is set, and a frame that was
+                        // already accepted here is counted above.
+                        fatal = true;
+                    }
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -866,6 +889,13 @@ fn engine_sender(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+
+    if fatal {
+        discard_queue(&receiver, &state);
+        drop(fd);
+        eprintln!("veth sender for {name} ({iface}) stopped after a fatal send error");
+        return;
     }
 
     drain_queue(raw, ifindex, &receiver, &state, &mut warned);
@@ -1003,10 +1033,24 @@ fn transmit(
             return SendStatus::Dropped;
         }
 
-        if code == Some(libc::ENETDOWN) || code == Some(libc::ENODEV) || code == Some(libc::ENXIO) {
-            // The frame that observed the removal is itself a failed send: count
-            // it before disabling the path so the per-engine conservation
-            // equation (sent + errors + drops == passed) stays exact.
+        if code == Some(libc::ENETDOWN) {
+            // Transient link-down: keep the engine path enabled so it recovers
+            // when the orchestrator brings the veth back. Every affected frame
+            // is counted, never silently lost.
+            state.send_errors.fetch_add(1, Ordering::Relaxed);
+            warn_once(
+                warned,
+                &state.iface,
+                "veth is down (ENETDOWN); frames are counted as send_errors and the path stays \
+                 enabled until the interface recovers",
+            );
+            return SendStatus::Dropped;
+        }
+
+        if code == Some(libc::ENODEV) || code == Some(libc::ENXIO) {
+            // The device is gone (removed or namespace teardown): the frame that
+            // observed it is itself a failed send, so count it before disabling
+            // the path. The per-engine conservation equation stays exact.
             state.send_errors.fetch_add(1, Ordering::Relaxed);
             state.fail(format!(
                 "veth send failed ({error}); the interface may have been removed; disabling this \

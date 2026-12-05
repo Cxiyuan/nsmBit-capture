@@ -337,8 +337,16 @@ static __attribute__((always_inline)) int parse_ipv4(
     if (off > pkt_len || pkt_len - off < header_len)
         return -1;
 
+    __u16 total_len;
     __u16 fragment;
     __u8 proto;
+    if (load_u16(ctx, off + 2, &total_len) != 0)
+        return -1;
+    if (total_len < header_len)
+        return -1;
+    if ((__u32)total_len > pkt_len - off)
+        return -1;
+    __u32 ip_end = off + (__u32)total_len;
     if (load_u16(ctx, off + 6, &fragment) != 0)
         return -1;
     if (load_u8(ctx, off + 9, &proto) != 0)
@@ -355,8 +363,8 @@ static __attribute__((always_inline)) int parse_ipv4(
     __u32 l4 = off + header_len;
     out->l4_off = l4;
     if ((fragment & 0x1fff) == 0 &&
-        (proto == IPPROTO_TCP || proto == IPPROTO_UDP) && l4 <= pkt_len &&
-        pkt_len - l4 >= 4) {
+        (proto == IPPROTO_TCP || proto == IPPROTO_UDP) && l4 <= ip_end &&
+        ip_end - l4 >= 4) {
         if (load_u16(ctx, l4, &out->sport) == 0 &&
             load_u16(ctx, l4 + 2, &out->dport) == 0)
             out->has_ports = 1;
@@ -375,8 +383,14 @@ static __attribute__((always_inline)) int parse_ipv6(
         return -1;
 
     __u8 next_header;
+    __u16 payload_len;
     if (load_u8(ctx, off + 6, &next_header) != 0)
         return -1;
+    if (load_u16(ctx, off + 4, &payload_len) != 0)
+        return -1;
+    if ((__u32)payload_len > pkt_len - off - 40)
+        return -1;
+    __u32 ip_end = off + 40 + (__u32)payload_len;
     if (load_bytes(ctx, off + 8, out->src, 16) != 0)
         return -1;
     if (load_bytes(ctx, off + 24, out->dst, 16) != 0)
@@ -402,33 +416,36 @@ static __attribute__((always_inline)) int parse_ipv6(
         if (next_header == 0 || next_header == 43 || next_header == 60) {
             __u8 next;
             __u8 length_units;
-            if (load_u8(ctx, cursor, &next) != 0 ||
+            if (cursor > ip_end || ip_end - cursor < 2 ||
+                load_u8(ctx, cursor, &next) != 0 ||
                 load_u8(ctx, cursor + 1, &length_units) != 0)
                 return -1;
             cursor += ((__u32)length_units + 1) * 8;
-            if (cursor > pkt_len)
+            if (cursor > ip_end)
                 return -1;
             next_header = next;
         } else if (next_header == 51) {
             __u8 next;
             __u8 length_units;
-            if (load_u8(ctx, cursor, &next) != 0 ||
+            if (cursor > ip_end || ip_end - cursor < 2 ||
+                load_u8(ctx, cursor, &next) != 0 ||
                 load_u8(ctx, cursor + 1, &length_units) != 0)
                 return -1;
             cursor += ((__u32)length_units + 2) * 4;
-            if (cursor > pkt_len)
+            if (cursor > ip_end)
                 return -1;
             next_header = next;
         } else if (next_header == 44) {
             __u8 next;
             __u16 fragment;
-            if (load_u8(ctx, cursor, &next) != 0 ||
+            if (cursor > ip_end || ip_end - cursor < 8 ||
+                load_u8(ctx, cursor, &next) != 0 ||
                 load_u16(ctx, cursor + 2, &fragment) != 0)
                 return -1;
             fragment_seen = 1;
             fragment_first = (fragment >> 3) == 0;
             cursor += 8;
-            if (cursor > pkt_len)
+            if (cursor > ip_end)
                 return -1;
             next_header = next;
         } else {
@@ -445,8 +462,8 @@ static __attribute__((always_inline)) int parse_ipv6(
     out->proto = next_header;
     out->l4_off = cursor;
     if ((next_header == IPPROTO_TCP || next_header == IPPROTO_UDP) &&
-        (!fragment_seen || fragment_first) && cursor <= pkt_len &&
-        pkt_len - cursor >= 4) {
+        (!fragment_seen || fragment_first) && cursor <= ip_end &&
+        ip_end - cursor >= 4) {
         if (load_u16(ctx, cursor, &out->sport) == 0 &&
             load_u16(ctx, cursor + 2, &out->dport) == 0)
             out->has_ports = 1;
