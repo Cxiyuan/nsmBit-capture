@@ -866,9 +866,7 @@ fn engine_sender(
                     // contain frames that were accepted before `failed` became
                     // visible. Consume them and account them explicitly; never
                     // leave a queued frame uncounted.
-                    state
-                        .shutdown_queue_dropped
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.shutdown_queue_dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 match transmit(raw, ifindex, &frame, &state, &mut warned) {
