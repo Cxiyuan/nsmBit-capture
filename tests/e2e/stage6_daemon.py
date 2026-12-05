@@ -1485,7 +1485,8 @@ def scenario_hot_userspace(context):
         send_frame(topology, context.scratch_path("h1-40000-c.frame"), udp_frame(50000, 40000, [10, 10, 1, 2], [10, 10, 1, 3]))
         send_frame(topology, context.scratch_path("h1-40001-c.frame"), udp_frame(50000, 40001, [10, 10, 1, 2], [10, 10, 1, 3]))
         # Wait for a stats event that covers both frames; the count must stay at
-        # 3 because the rejected 40001 frame is not written by the old filter.
+        # 3 because the rejected filter is not applied: only the last successful
+        # filter (port=40001) writes, so the 40000 frame is not archived.
         event = wait_newer_stats_event(session_stats, baseline_elapsed)
         check(
             event["stats"]["packets"] == 3,
@@ -1505,9 +1506,13 @@ def scenario_hot_userspace(context):
 
         stopped = stop_capture(daemon.socket_path)
         info, ports = pcap_ports(stopped["session"]["output"])
+        # a: port=40000. b: successful hot update to port=40001. c: after the
+        # rejected update the last successful rule (40001) must still be active,
+        # so c writes 40001. The final hot-fields PUT moves the filter to
+        # 40000 only after c, and no frame is sent afterwards.
         check(
-            ports == [40000, 40001, 40000],
-            "pcapng ports are {}, expected [40000, 40001, 40000]".format(ports),
+            ports == [40000, 40001, 40001],
+            "pcapng ports are {}, expected [40000, 40001, 40001]".format(ports),
         )
         check(len(info["packets"]) == 3, "pcapng has {} packets, expected 3".format(len(info["packets"])))
         assert_finished_session(stopped["session"]["meta"], stopped["session"]["stats"])
