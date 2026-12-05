@@ -8,7 +8,9 @@
 //! 4. write the running `.meta.json` and the `start` event;
 //! 5. capture until duration/file-size/signal/disk-full/memory limit;
 //! 6. finalise in the safe order: pcapng first (never lose captured data),
-//!    then drop counters, detach XDP, restore promisc, final metadata, events.
+//!    then drop counters, detach XDP, restore promisc, `stop`/`error` events,
+//!    and the final metadata last, so a failed event write is reflected in
+//!    `exit_reason` instead of leaving stale `signal` in `.meta.json`.
 //!
 //! Setup failures unwind everything already acquired and never publish a
 //! half-written pcapng: the writer keeps a 0600 temporary sibling until the
@@ -17,7 +19,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::cli::CaptureArgs;
+use super::cli::{CaptureArgs, ExplicitFlags};
+use super::config::{self, FileConfig};
 use super::filter::PacketFilter;
 use super::ids::new_session_id;
 use super::journal::StatsJournal;
@@ -30,7 +33,9 @@ use crate::capture::{
     stop_requested, wall_clock_offset_ns, POLL_SLICE,
 };
 use crate::error::{interface, io as io_error, usage, ProbeError};
-use crate::model::{parse_record, Mode};
+use crate::model::{
+    parse_record, Mode, DEFAULT_SNAPLEN, MAX_SNAPLEN, MIN_SNAPLEN, STAGE1_RING_BUFFER_BYTES,
+};
 use crate::net::{self, PromiscGuard};
 use crate::pcapng::PcapNgWriter;
 use crate::sysinfo;
@@ -77,8 +82,22 @@ impl ExitReason {
 /// Errors returned here are setup/validation failures; they are mapped to the
 /// exit-code contract by the binary. Once the capture loop has started, the
 /// session always finalises its files and returns a code instead of an `Err`.
-pub fn run(args: CaptureArgs, objects: &[RingBufferObject]) -> Result<i32, ProbeError> {
-    let config = build_config(args)?;
+pub fn run(
+    args: CaptureArgs,
+    explicit: &ExplicitFlags,
+    objects: &[RingBufferObject],
+) -> Result<i32, ProbeError> {
+    let config = build_config(&args, explicit)?;
+
+    // `--check-config` validates the effective configuration (file + command
+    // line) without privileges, an interface lookup or XDP attach, and without
+    // creating any capture artefact. See `config::ensure_writable_target`.
+    if args.check_config {
+        check_config_paths(&config)?;
+        print_check_ok(&config);
+        return Ok(0);
+    }
+
     let object = objects
         .iter()
         .find(|candidate| candidate.bytes == config.ring_buffer_bytes)
@@ -115,81 +134,277 @@ pub fn run(args: CaptureArgs, objects: &[RingBufferObject]) -> Result<i32, Probe
     run_session(&config, object, ifindex, reserve_bytes)
 }
 
-fn build_config(args: CaptureArgs) -> Result<Config, ProbeError> {
-    net::validate_iface_name(&args.iface)?;
+/// Resolves the effective configuration: `--config` file values first, then
+/// explicit command-line flags, then the documented defaults.
+fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, ProbeError> {
+    let file = match &args.config {
+        Some(path) => Some(config::load(path)?),
+        None => None,
+    };
 
-    if args.duration == 0 || args.duration > limits::MAX_DURATION_SECONDS {
+    let iface = match (&args.iface, file.as_ref().and_then(|file| file.iface.as_ref())) {
+        (Some(iface), _) => iface.clone(),
+        (None, Some(iface)) => iface.clone(),
+        (None, None) => {
+            return Err(usage(
+                "no interface configured: pass --iface IFACE or set `iface` in the --config file",
+            ));
+        }
+    };
+    net::validate_iface_name(&iface)?;
+
+    let output = match (&args.output, file.as_ref().and_then(|file| file.output.as_ref())) {
+        (Some(output), _) => output.clone(),
+        (None, Some(output)) => output.clone(),
+        (None, None) => {
+            return Err(usage(
+                "no output configured: pass --output PATH or set `output` in the --config file",
+            ));
+        }
+    };
+
+    let duration = if explicit.duration {
+        args.duration
+    } else {
+        file.as_ref()
+            .and_then(|file| file.duration)
+            .unwrap_or(limits::DEFAULT_DURATION_SECONDS)
+    };
+    if !(1..=limits::MAX_DURATION_SECONDS).contains(&duration) {
         return Err(usage(format!(
-            "--duration must be between 1 and {} seconds",
+            "capture duration must be between 1 and {} seconds (config key `duration` or \
+             --duration), got {duration}",
             limits::MAX_DURATION_SECONDS
         )));
     }
-    if args.max_file_size == 0 {
-        return Err(usage("--max-file-size must be greater than zero"));
-    }
-    if !(crate::model::MIN_SNAPLEN..=crate::model::MAX_SNAPLEN).contains(&args.snaplen) {
-        return Err(usage(format!(
-            "--snaplen must be between {} and {}",
-            crate::model::MIN_SNAPLEN,
-            crate::model::MAX_SNAPLEN
-        )));
-    }
-    if args.stats_interval == 0 {
-        return Err(usage("--stats-interval must be at least 1 second"));
-    }
 
-    if args.output.file_name().is_none() {
-        return Err(usage(
-            "--output must name a file, for example /var/tmp/mirror0.pcapng",
-        ));
-    }
-    if args.output.is_dir() {
+    let max_file_size = if explicit.max_file_size {
+        args.max_file_size
+    } else {
+        match file.as_ref().and_then(|file| file.max_file_size.as_ref()) {
+            Some(value) => config::max_file_size(value)?,
+            None => limits::MAX_FILE_SIZE_BYTES_DEFAULT,
+        }
+    };
+
+    let snaplen = if explicit.snaplen {
+        args.snaplen
+    } else {
+        file.as_ref()
+            .and_then(|file| file.snaplen)
+            .unwrap_or(DEFAULT_SNAPLEN)
+    };
+    if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
         return Err(usage(format!(
-            "--output {} is a directory; pass a pcapng file path",
-            args.output.display()
+            "snaplen must be between {MIN_SNAPLEN} and {MAX_SNAPLEN} (config key `snaplen` or \
+             --snaplen)"
         )));
     }
 
-    let meta_path = SessionInfo::meta_path_for(&args.output);
-    if meta_path == args.output {
+    // Both sources are already range-checked: the flag parser and
+    // `config::ring_buffer` accept only the compiled 64/128 MiB capacities.
+    let ring_buffer_bytes = if explicit.ring_buffer {
+        args.ring_buffer
+    } else {
+        match file.as_ref().and_then(|file| file.ring_buffer.as_ref()) {
+            Some(value) => config::ring_buffer(value)?,
+            None => STAGE1_RING_BUFFER_BYTES,
+        }
+    };
+
+    let reserve_size = if explicit.reserve_size {
+        args.reserve_size
+    } else {
+        match file.as_ref().and_then(|file| file.reserve_size.as_ref()) {
+            Some(value) => Some(config::reserve_size(value)?),
+            None => None,
+        }
+    };
+
+    let stats_interval = if explicit.stats_interval {
+        args.stats_interval
+    } else {
+        file.as_ref()
+            .and_then(|file| file.stats_interval)
+            .unwrap_or(limits::STATS_INTERVAL_SECONDS_DEFAULT)
+    };
+    if !(1..=limits::STATS_INTERVAL_SECONDS_MAX).contains(&stats_interval) {
+        return Err(usage(format!(
+            "stats interval must be between 1 and {} seconds (config key `stats_interval` or \
+             --stats-interval), got {stats_interval}",
+            limits::STATS_INTERVAL_SECONDS_MAX
+        )));
+    }
+
+    if output.file_name().is_none() {
         return Err(usage(
-            "--output must not already use the .meta.json suffix; choose a .pcapng path",
+            "output must name a file, for example /var/tmp/mirror0.pcapng",
         ));
     }
-    if let Some(stats_json) = &args.stats_json {
-        if stats_json == &args.output || stats_json == &meta_path {
+    if output.is_dir() {
+        return Err(usage(format!(
+            "output {} is a directory; pass a pcapng file path",
+            output.display()
+        )));
+    }
+
+    let meta_path = SessionInfo::meta_path_for(&output);
+    if meta_path == output {
+        return Err(usage(
+            "output must not already use the .meta.json suffix; choose a .pcapng path",
+        ));
+    }
+    if meta_path.is_dir() {
+        return Err(usage(format!(
+            "meta path {} is a directory; the .meta.json path must be a file",
+            meta_path.display()
+        )));
+    }
+
+    let stats_json = resolve_stats(args, explicit, file.as_ref(), &output, &meta_path)?;
+    let filter = resolve_filter(args, explicit, file.as_ref())?;
+
+    Ok(Config {
+        iface,
+        output,
+        meta_path,
+        stats_json,
+        duration: Duration::from_secs(duration),
+        max_file_size,
+        snaplen,
+        filter,
+        ring_buffer_bytes,
+        reserve_size,
+        stats_interval: Duration::from_secs(stats_interval),
+        set_promisc: !args.no_promisc,
+    })
+}
+
+/// Resolves the optional `.stats.jsonl` event stream.
+///
+/// Order: `--no-stats` (explicit disable), then an explicit `--stats-json`,
+/// then the file's `stats`/`stats_path` pair. A `stats = false` with a
+/// `stats_path`, or `stats = true` without a path, is a contradictory file and
+/// is rejected instead of silently ignored.
+fn resolve_stats(
+    args: &CaptureArgs,
+    explicit: &ExplicitFlags,
+    file: Option<&FileConfig>,
+    output: &Path,
+    meta_path: &Path,
+) -> Result<Option<PathBuf>, ProbeError> {
+    let path = if args.no_stats {
+        None
+    } else if explicit.stats_json {
+        args.stats_json.clone()
+    } else {
+        match file {
+            None => None,
+            Some(file) => match (file.stats, &file.stats_path) {
+                (Some(false), Some(_)) => {
+                    return Err(usage(
+                        "config sets `stats = false` but also sets `stats_path`; remove one of them",
+                    ));
+                }
+                (Some(true), None) => {
+                    return Err(usage(
+                        "config sets `stats = true` but has no `stats_path`; add `stats_path` or \
+                         set `stats = false`",
+                    ));
+                }
+                (_, Some(path)) => Some(path.clone()),
+                (_, None) => None,
+            },
+        }
+    };
+
+    if let Some(path) = &path {
+        if path == output || path == meta_path {
             return Err(usage(
-                "--stats-json must differ from --output and from the derived .meta.json path",
+                "the stats path must differ from the output and from the derived .meta.json path",
             ));
         }
-        let parent = output_parent(stats_json);
+        if path.is_dir() {
+            return Err(usage(format!(
+                "stats path {} is a directory; pass a .stats.jsonl file path",
+                path.display()
+            )));
+        }
+        let parent = output_parent(path);
         if !parent.is_dir() {
             return Err(usage(format!(
-                "stats event directory {} does not exist; create it or choose another --stats-json path",
+                "stats event directory {} does not exist; create it or choose another stats path",
                 parent.display()
             )));
         }
     }
 
-    let filter = match &args.filter {
-        Some(expression) => Some(PacketFilter::parse(expression)?),
-        None => None,
-    };
+    Ok(path)
+}
 
-    Ok(Config {
-        iface: args.iface,
-        output: args.output,
-        meta_path,
-        stats_json: args.stats_json,
-        duration: Duration::from_secs(args.duration),
-        max_file_size: args.max_file_size,
-        snaplen: args.snaplen,
-        filter,
-        ring_buffer_bytes: args.ring_buffer,
-        reserve_size: args.reserve_size,
-        stats_interval: Duration::from_secs(args.stats_interval),
-        set_promisc: !args.no_promisc,
-    })
+/// Resolves the userspace filter from `--no-filter`, `--filter` or the file.
+fn resolve_filter(
+    args: &CaptureArgs,
+    explicit: &ExplicitFlags,
+    file: Option<&FileConfig>,
+) -> Result<Option<PacketFilter>, ProbeError> {
+    if args.no_filter {
+        return Ok(None);
+    }
+    if explicit.filter {
+        return match &args.filter {
+            Some(expression) => PacketFilter::parse(expression).map(Some),
+            None => Ok(None),
+        };
+    }
+
+    match file.and_then(|file| file.filter.as_deref()) {
+        Some(expression) => PacketFilter::parse(expression)
+            .map(Some)
+            .map_err(|error| usage(format!("config key `filter`: {error}"))),
+        None => Ok(None),
+    }
+}
+
+/// Validates that the configured targets can be created, without creating
+/// them. Used by `--check-config` only.
+fn check_config_paths(config: &Config) -> Result<(), ProbeError> {
+    config::ensure_writable_target(&config.output, "output")?;
+    config::ensure_writable_target(&config.meta_path, "meta")?;
+    if let Some(path) = &config.stats_json {
+        config::ensure_writable_target(path, "stats")?;
+    }
+    Ok(())
+}
+
+fn print_check_ok(config: &Config) {
+    let filter = config
+        .filter
+        .as_ref()
+        .map(|filter| filter.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let stats_jsonl = config
+        .stats_json
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let reserve = config
+        .reserve_size
+        .map(|bytes| bytes.to_string())
+        .unwrap_or_else(|| "auto".to_string());
+    println!(
+        "config_ok iface={} output={} snaplen={} duration_seconds={} max_file_size={} \
+         ring_buffer_bytes={} reserve_size={reserve} stats_jsonl={stats_jsonl} \
+         stats_interval_seconds={} filter={filter} promisc={}",
+        config.iface,
+        config.output.display(),
+        config.snaplen,
+        config.duration.as_secs(),
+        config.max_file_size,
+        config.ring_buffer_bytes,
+        config.stats_interval.as_secs(),
+        if config.set_promisc { "on" } else { "off" }
+    );
 }
 
 fn check_platform() -> Result<(), ProbeError> {
@@ -427,20 +642,6 @@ fn finish_session(
         .duration_since(start_wall)
         .unwrap_or(Duration::ZERO)
         .as_secs();
-    let primary_error = failures.first().map(|error| error.to_string());
-
-    if let Err(error) = info.write_final(
-        stats,
-        start_wall,
-        end_wall,
-        reason.as_str(),
-        primary_error.as_deref(),
-    ) {
-        // The running marker must not outlive the process.
-        discard_stale_running_meta(info);
-        failures.push(error);
-        reason = ExitReason::Error;
-    }
 
     if let Some(journal) = journal.as_mut() {
         if reason == ExitReason::Error {
@@ -459,6 +660,24 @@ fn finish_session(
             failures.push(error);
             reason = ExitReason::Error;
         }
+    }
+
+    // Final metadata is written after the journal: if `journal.stop` failed,
+    // the exit reason has already been upgraded to `error` and the meta file
+    // must not keep claiming `exit_reason: "signal"` for a failed shutdown
+    // (issue #9 P3-1).
+    let primary_error = failures.first().map(|error| error.to_string());
+    if let Err(error) = info.write_final(
+        stats,
+        start_wall,
+        end_wall,
+        reason.as_str(),
+        primary_error.as_deref(),
+    ) {
+        // The running marker must not outlive the process.
+        discard_stale_running_meta(info);
+        failures.push(error);
+        reason = ExitReason::Error;
     }
 
     for failure in &failures {
@@ -550,6 +769,17 @@ fn explain_attach_failure(error: ProbeError, iface: &str) -> ProbeError {
     }
 }
 
+/// Maximum records drained from the ring buffer before the capture loop
+/// re-checks SIGINT/SIGTERM, `--duration`, disk/memory health and stats.
+///
+/// Before this bound existed, `poll()` drained the ring buffer until it was
+/// empty. Under sustained load it never emptied, so the control-plane checks
+/// only ran after the flood stopped (issue #10, audit P2-4). A bounded batch
+/// keeps signal and duration response time independent of traffic volume; the
+/// callback itself must not return `false` here because that would discard the
+/// in-flight record instead of resuming it in the next batch.
+const CONTROL_CHECK_RECORDS: usize = 256;
+
 fn capture_loop(
     backend: &mut AyaBackend,
     writer: &mut PcapNgWriter,
@@ -610,7 +840,7 @@ fn capture_loop(
                 true
             };
 
-            backend.poll(POLL_SLICE, &mut callback)?;
+            backend.poll_batch(POLL_SLICE, CONTROL_CHECK_RECORDS, &mut callback)?;
         }
 
         if let Some(error) = write_error {

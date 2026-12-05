@@ -1,0 +1,61 @@
+# nsmbit capture configuration file (schema for `nsmbit capture --config`).
+#
+# Copy this file next to your deployment (for example /etc/nsmbit/nsmbit.toml),
+# edit the values, then run:
+#
+#   sudo nsmbit capture --config /etc/nsmbit/nsmbit.toml
+#
+# Validate first without touching XDP, root or the output files:
+#
+#   nsmbit capture --config /etc/nsmbit/nsmbit.toml --check-config
+#
+# Every key is optional. Explicit command-line flags override the file; keys
+# omitted here use the same defaults as the command line. Relative paths are
+# resolved against the current working directory.
+#
+# Unknown keys and wrong value types are rejected with a line number instead of
+# being ignored.
+
+# Mirror/SPAN interface that XDP attaches to. Required.
+iface = "ens192"
+
+# Output pcapng file. `<output>.meta.json` is written next to it. Required.
+output = "/var/tmp/mirror.pcapng"
+
+# Bytes of each frame to keep, 64..=65535. Default 9000 (jumbo frames).
+# Keep it <= interface MTU + 18 to avoid truncating nothing and warning.
+snaplen = 9000
+
+# Userspace filter, same grammar as --filter:
+#   proto=tcp|udp|icmp, ip=ADDR, src_ip=ADDR, dst_ip=ADDR,
+#   port=PORT, src_port=PORT, dst_port=PORT
+# Comma means logical AND. Omit the key (or use --no-filter) to capture all.
+#filter = "proto=tcp,port=443"
+
+# Capture duration in seconds, 1..=3600. Default 3600 (one hour).
+duration = 3600
+
+# Stop before one pcapng file exceeds this size. Default 10GB.
+# Quoted size string: B/KB/MB/GB/TB (powers of 1024) or a byte count such as
+# "10737418240".
+max_file_size = "10GB"
+
+# Free space kept for the analysis engine, frontend and system.
+# Default: the larger of 20GB or 10% of the output filesystem.
+# 0 disables the guard (not recommended on production appliances).
+reserve_size = "20GB"
+
+# Ring buffer capacity. Only the capacities compiled into the binary work:
+# 64MB (default) or 128MB (maximum). 128MB needs ~128MB less RAM for other
+# processes and is the hard upper bound.
+ring_buffer = "64MB"
+
+# Structured .stats.jsonl event stream for the analysis engine.
+# Set stats = true and give stats_path to enable it; both keys are optional.
+# stats = true requires stats_path, and stats = false must not set stats_path.
+stats = false
+#stats_path = "/var/tmp/mirror.stats.jsonl"
+
+# Seconds between periodic `stats` events and screen statistics, 1..=300.
+# Default 5. Only meaningful when stats is enabled.
+stats_interval = 5

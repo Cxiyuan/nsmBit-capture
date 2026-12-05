@@ -108,15 +108,23 @@ impl AyaBackend {
         timeout: Duration,
         callback: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), ProbeError> {
-        let mut had_data = false;
-        while let Some(item) = self.ring.next() {
-            had_data = true;
-            if !callback(&item) {
-                return Ok(());
-            }
-        }
+        self.poll_batch(timeout, usize::MAX, callback)
+    }
 
-        if had_data {
+    /// Like [`Self::poll`], but returns after at most `max_records` records.
+    ///
+    /// Stage 1 uses this bound so the caller re-checks SIGINT/SIGTERM,
+    /// `--duration`, disk/memory health and the stats interval even while the
+    /// ring buffer never empties (issue #10). The limit is applied between
+    /// records, so the record that would cross it is left in the ring for the
+    /// next call instead of being dropped.
+    pub fn poll_batch(
+        &mut self,
+        timeout: Duration,
+        max_records: usize,
+        callback: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), ProbeError> {
+        if self.drain_available(max_records, callback) > 0 {
             // There may be more data immediately; do not block yet.
             return Ok(());
         }
@@ -145,12 +153,30 @@ impl AyaBackend {
             break;
         }
 
-        while let Some(item) = self.ring.next() {
+        self.drain_available(max_records, callback);
+        Ok(())
+    }
+
+    /// Drains at most `max_records` records and returns how many were handled.
+    ///
+    /// The loop condition is checked before taking the next item, so hitting
+    /// the bound never consumes a record that the next call will not process.
+    fn drain_available(
+        &mut self,
+        max_records: usize,
+        callback: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> usize {
+        let mut processed = 0usize;
+        while processed < max_records {
+            let Some(item) = self.ring.next() else {
+                break;
+            };
+            processed += 1;
             if !callback(&item) {
                 break;
             }
         }
-        Ok(())
+        processed
     }
 
     /// Sums the per-CPU counters incremented when `bpf_ringbuf_reserve` fails.
