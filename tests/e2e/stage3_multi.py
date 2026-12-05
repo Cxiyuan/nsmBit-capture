@@ -32,7 +32,9 @@ Scenarios:
                      small tmpfs that is filled while both ports capture stops
                      that port only (exit_reason=error, explicit meta error,
                      finalised pcapng); the other port keeps capturing after
-                     it and its files are complete and not deleted.
+                     it and its files are complete and not deleted. The
+                     failure appears when the journal needs a new page, since
+                     appends into its already-allocated page still succeed.
   ring-budget-start
                  the accepted aggregate ring configurations really start and
                  report their capacities: 128MB+64MB and 3 x 64MB. Process
@@ -113,10 +115,10 @@ SHUTDOWN_SEND_COUNT = 70000
 SHUTDOWN_FRAME_LEN = 2048
 SHUTDOWN_SLOW_WRITE_US = "500"
 
-# P2 #10 (issue #10): one port's stats journal is placed on a tiny tmpfs that
-# is filled while both ports are capturing. The port must fail only itself
-# with exit_reason=error, keep its finalised pcapng and write a terminal meta;
-# the other port must keep capturing and keep all of its data.
+# P2 #10 (issue #10): one port's stats journal is placed on a small tmpfs that
+# is filled to ENOSPC while both ports are capturing. The port must fail
+# only itself with exit_reason=error, keep its finalised pcapng and write a
+# terminal meta; the other port must keep capturing and keep all of its data.
 WRITE_FAILURE_A_FRAMES = 15
 WRITE_FAILURE_A_EXTRA_FRAMES = 10
 WRITE_FAILURE_B_FRAMES = 12
@@ -975,11 +977,13 @@ def mount_tmpfs(path, size):
     run(["mount", "-t", "tmpfs", "-o", "size={}".format(size), "tmpfs", path])
 
 
-def fill_filesystem(path, name):
-    """Fill a tmpfs to ENOSPC with an explicit block loop.
+def fill_tmpfs(path, name):
+    """Fill a test-owned tmpfs to ENOSPC with an explicit block loop.
 
-    Using a small, test-owned tmpfs makes the failure reproducible on any
-    runner instead of depending on the machine's real disk filling up.
+    This makes the write failure reproducible on any runner instead of
+    depending on the machine's real disk filling up. The stats journal keeps
+    writing into the page it already allocated; the next append that needs a
+    new page fails with ENOSPC, so the caller waits for that boundary.
     """
     target = os.path.join(path, name)
     descriptor = os.open(
@@ -1005,13 +1009,14 @@ def fill_filesystem(path, name):
 
 
 def _write_failure_isolation_case(context):
-    """P2 #10: one port's stats journal hits ENOSPC; the other port continues.
+    """P2 #10: one port's stats filesystem runs out of space; the other runs.
 
     The failing port's output stays on the normal filesystem, so its final
     pcapng and terminal meta can still be written (the product persists
     captured data first). Its stats journal lives on a 3 MiB tmpfs that is
-    filled after both ports have captured their first frames; the next
-    periodic stats write fails with ENOSPC.
+    filled after both ports have captured their first frames. The journal
+    keeps appending inside its already-allocated page; the first append that
+    needs a new page fails with ENOSPC.
     """
     topology_a = PortTopology(context, "wa", 0)
     topology_b = PortTopology(context, "wb", 1)
@@ -1073,9 +1078,11 @@ def _write_failure_isolation_case(context):
         check(events_b and events_b[0].get("event") == "start",
               "the port B stats journal has no start event before the "
               "failure injection")
-        fill_filesystem(stats_dir, "filler.bin")
+        fill_tmpfs(stats_dir, "filler.bin")
 
         # B must stop itself; the multi-port process must stay alive for A.
+        # The journal can still append inside its already-allocated page, so
+        # the failure appears when the next stats event needs a fresh page.
         def port_b_finished():
             if capture.process.poll() is not None:
                 raise Failure(
@@ -1085,8 +1092,8 @@ def _write_failure_isolation_case(context):
             return os.path.isfile(meta_path(output_b))
 
         wait_until(
-            port_b_finished, 30,
-            "port {} to stop after its stats journal hit ENOSPC".format(
+            port_b_finished, 60,
+            "port {} to stop after its stats tmpfs ran out of space".format(
                 topology_b.host_if))
         check(capture.process.poll() is None,
               "the port B stats write failure stopped the whole multi-port "
@@ -1154,7 +1161,7 @@ def _write_failure_isolation_case(context):
             "failing_packets": WRITE_FAILURE_B_FRAMES,
             "healthy_iface": meta_a.get("interface"),
             "healthy_packets": total_a,
-            "stats_failure": "tmpfs ENOSPC",
+            "stats_failure": "tmpfs filled to ENOSPC",
         }
     finally:
         if capture is not None:
@@ -1246,7 +1253,7 @@ def run_sustained_rss_case(context, tag, rings):
             ports.append(base_port(topology, output, stats_path, ring=ring))
             payload = b"NSMRS" + bytes(
                 ((index * 31 + offset) & 0xFF)
-                for offset in range(RSS_SUSTAINED_FRAME_LEN - 14 - 6))
+                for offset in range(RSS_SUSTAINED_FRAME_LEN - 14 - 5))
             frame = base.ethernet_frame(
                 topology.host_mac, topology.ns_mac, CUSTOM_ETHERTYPE,
                 payload)
