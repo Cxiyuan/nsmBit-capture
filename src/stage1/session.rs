@@ -419,8 +419,14 @@ fn build_config(
         ));
     }
 
-    let (base_stats_enabled, base_stats) =
-        resolve_stats(args, explicit, file, &output, &base_meta_path, args.daemon_session)?;
+    let (base_stats_enabled, base_stats) = resolve_stats(
+        args,
+        explicit,
+        file,
+        &output,
+        &base_meta_path,
+        args.daemon_session,
+    )?;
 
     let (output, meta_path, stats_json) = if args.daemon_session {
         // Daemon sessions get a unique file set. The pcapng/meta names come
