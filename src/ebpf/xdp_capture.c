@@ -32,6 +32,9 @@ typedef unsigned long long __u64;
 #define BPF_MAP_TYPE_LPM_TRIE 11
 #define BPF_MAP_TYPE_RINGBUF 27
 
+/* LPM tries require preallocation to be disabled. */
+#define BPF_F_NO_PREALLOC 1
+
 #define DEFAULT_SNAPLEN 9000
 #define MAX_CAPTURE_BYTES 65535
 
@@ -205,6 +208,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, struct lpm_key_v4);
     __type(value, __u8);
 } nets_v4 SEC(".maps");
@@ -212,6 +216,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, struct lpm_key_v6);
     __type(value, __u8);
 } nets_v6 SEC(".maps");
