@@ -8,9 +8,10 @@
 //! 4. write the running `.meta.json` and the `start` event;
 //! 5. capture until duration/file-size/signal/disk-full/memory limit;
 //! 6. finalise in the safe order: pcapng first (never lose captured data),
-//!    then drop counters, detach XDP, restore promisc, `stop`/`error` events,
-//!    and the final metadata last, so a failed event write is reflected in
-//!    `exit_reason` instead of leaving stale `signal` in `.meta.json`.
+//!    then detach XDP and account for the ring backlog and kernel drops,
+//!    restore promisc, write `stop`/`error` events, and the final metadata
+//!    last, so a failed event write is reflected in `exit_reason` instead of
+//!    leaving stale `signal` in `.meta.json`.
 //!
 //! Setup failures unwind everything already acquired and never publish a
 //! half-written pcapng: the writer keeps a 0600 temporary sibling until the
@@ -637,11 +638,18 @@ fn finish_session(
         }
     };
 
-    // Stop the kernel producer before final accounting. Records that were
-    // already queued when the bounded drain stopped (issue #4) are then counted
-    // instead of disappearing silently when the backend is dropped. Detaching
-    // only stops new copies; the pcapng bytes already in userspace are still
-    // flushed by `writer.finish()` below.
+    // Persist captured data first: this is the stage-1 safe order, and a
+    // finalisation failure keeps the partial file instead of discarding it.
+    if let Err(error) = writer.finish() {
+        failures.push(error);
+        if reason != ExitReason::DiskFull {
+            reason = ExitReason::Error;
+        }
+    }
+
+    // Stop the kernel producer, then count whatever the bounded drain could not
+    // write before dropping the backend (issue #4). Detaching only stops new
+    // copies; the pcapng bytes were already flushed above.
     let mut shutdown_drops = 0u64;
     let detached = match backend.finish() {
         Ok(()) => true,
@@ -678,6 +686,8 @@ fn finish_session(
         );
     }
 
+    // Read the kernel drop counters after detaching so overflow that happened
+    // while the final buffers were being flushed is included in `drops`.
     let kernel_drops = match backend.drops() {
         Ok(drops) => drops,
         Err(error) => {
@@ -689,14 +699,6 @@ fn finish_session(
         }
     };
     stats.drops = kernel_drops.saturating_add(stats.user_drops);
-
-    // Persist captured data before touching the interface state.
-    if let Err(error) = writer.finish() {
-        failures.push(error);
-        if reason != ExitReason::DiskFull {
-            reason = ExitReason::Error;
-        }
-    }
 
     if let Some(guard) = promisc_guard {
         if let Err(error) = guard.restore() {
