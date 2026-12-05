@@ -341,9 +341,9 @@ impl Predicate {
                     .iter()
                     .any(|range| range.contains(source) || range.contains(destination))
             }),
-            Field::SrcPort => datagram.ports.is_some_and(|(source, _)| {
-                self.ports.iter().any(|range| range.contains(source))
-            }),
+            Field::SrcPort => datagram
+                .ports
+                .is_some_and(|(source, _)| self.ports.iter().any(|range| range.contains(source))),
             Field::DstPort => datagram.ports.is_some_and(|(_, destination)| {
                 self.ports.iter().any(|range| range.contains(destination))
             }),
@@ -489,22 +489,19 @@ impl PacketFilter {
                 }
             }
             Field::Port => {
-                if predicate.ports.len() == 1
-                    && predicate.ports[0].start == predicate.ports[0].end
+                if predicate.ports.len() == 1 && predicate.ports[0].start == predicate.ports[0].end
                 {
                     self.port = Some(predicate.ports[0].start);
                 }
             }
             Field::SrcPort => {
-                if predicate.ports.len() == 1
-                    && predicate.ports[0].start == predicate.ports[0].end
+                if predicate.ports.len() == 1 && predicate.ports[0].start == predicate.ports[0].end
                 {
                     self.src_port = Some(predicate.ports[0].start);
                 }
             }
             Field::DstPort => {
-                if predicate.ports.len() == 1
-                    && predicate.ports[0].start == predicate.ports[0].end
+                if predicate.ports.len() == 1 && predicate.ports[0].start == predicate.ports[0].end
                 {
                     self.dst_port = Some(predicate.ports[0].start);
                 }

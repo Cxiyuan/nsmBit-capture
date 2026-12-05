@@ -98,9 +98,7 @@ impl Effective {
             None => STAGE1_RING_BUFFER_BYTES,
         };
 
-        let duration_seconds = file
-            .duration
-            .unwrap_or(limits::DEFAULT_DURATION_SECONDS);
+        let duration_seconds = file.duration.unwrap_or(limits::DEFAULT_DURATION_SECONDS);
         if !(1..=limits::MAX_DURATION_SECONDS).contains(&duration_seconds) {
             return Err(usage(format!(
                 "capture duration must be between 1 and {} seconds (config key `duration`), got \

@@ -257,11 +257,7 @@ impl Daemon {
         let (_, effective) = self.parse_config(&text)?;
 
         let session_id = new_session_id_utc();
-        let session = hot::session_paths(
-            &effective.output,
-            &session_id,
-            effective.stats.is_some(),
-        );
+        let session = hot::session_paths(&effective.output, &session_id, effective.stats.is_some());
         self.ensure_session_files_absent(&session)?;
 
         // Reap a worker that exited between API calls so `start` follows the
@@ -413,10 +409,7 @@ impl Daemon {
             })?;
         drop(worker_guard);
 
-        let ok = response
-            .get("ok")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
         if !ok {
             let code = response
                 .get("code")
@@ -682,9 +675,7 @@ fn acquire_instance_lock(run_dir: &Path) -> Result<std::fs::File, ProbeError> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
-        .map_err(|error| {
-            io_error(format!("cannot open lock file {}: {error}", path.display()))
-        })?;
+        .map_err(|error| io_error(format!("cannot open lock file {}: {error}", path.display())))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         let error = std::io::Error::last_os_error();
@@ -694,10 +685,7 @@ fn acquire_instance_lock(run_dir: &Path) -> Result<std::fs::File, ProbeError> {
                 path.display()
             )));
         }
-        return Err(io_error(format!(
-            "cannot lock {}: {error}",
-            path.display()
-        )));
+        return Err(io_error(format!("cannot lock {}: {error}", path.display())));
     }
     Ok(file)
 }

@@ -418,10 +418,7 @@ fn build_config(
         stats_interval: Duration::from_secs(stats_interval),
         set_promisc: !args.no_promisc,
         multi_port: false,
-        session_id: args
-            .session_id
-            .clone()
-            .unwrap_or_else(new_session_id),
+        session_id: args.session_id.clone().unwrap_or_else(new_session_id),
     })
 }
 
@@ -1167,7 +1164,7 @@ fn capture_loop(
     stats: &mut CaptureStats,
     start: Instant,
     hot: &mut HotState,
-    control: Option<&mut ControlChannel>,
+    mut control: Option<&mut ControlChannel>,
     baseline: Option<&Baseline>,
     veth: Option<&VethHandle>,
 ) -> Result<LoopEnd, ProbeError> {

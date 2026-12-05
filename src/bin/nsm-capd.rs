@@ -24,7 +24,11 @@ struct Cli {
     config: PathBuf,
 
     /// Unix socket for the management API.
-    #[arg(long, value_name = "PATH", default_value = "/run/nsm-cap/nsm-capd.sock")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/run/nsm-cap/nsm-capd.sock"
+    )]
     socket: PathBuf,
 
     /// Directory for the single-instance lock and PID file (0700).

@@ -56,16 +56,10 @@ impl ControlChannel {
     pub fn take_messages(&mut self) -> Result<Vec<Value>, ProbeError> {
         let mut chunk = [0u8; 8192];
         loop {
-            let read = unsafe {
-                libc::read(
-                    self.fd.as_raw_fd(),
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len(),
-                )
-            };
+            let read =
+                unsafe { libc::read(self.fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
             if read > 0 {
-                self.pending
-                    .extend_from_slice(&chunk[..read as usize]);
+                self.pending.extend_from_slice(&chunk[..read as usize]);
                 if self.pending.len() > MAX_BUFFER_BYTES {
                     return Err(internal(
                         "control channel message exceeds the 1 MiB protocol limit",
@@ -80,7 +74,7 @@ impl ControlChannel {
             }
             let error = std::io::Error::last_os_error();
             match error.raw_os_error() {
-                Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => break,
+                Some(libc::EAGAIN) => break,
                 Some(libc::EINTR) => continue,
                 _ => {
                     return Err(io_error(format!(
@@ -110,9 +104,8 @@ impl ControlChannel {
 
     /// Sends one JSON message followed by a newline, retrying on EAGAIN.
     pub fn send(&mut self, value: &Value) -> Result<(), ProbeError> {
-        let mut line = serde_json::to_vec(value).map_err(|error| {
-            internal(format!("cannot serialise a control message: {error}"))
-        })?;
+        let mut line = serde_json::to_vec(value)
+            .map_err(|error| internal(format!("cannot serialise a control message: {error}")))?;
         line.push(b'\n');
         let mut written = 0usize;
         while written < line.len() {
@@ -128,13 +121,11 @@ impl ControlChannel {
                 continue;
             }
             if rc == 0 {
-                return Err(io_error(
-                    "control channel closed while writing to nsm-capd",
-                ));
+                return Err(io_error("control channel closed while writing to nsm-capd"));
             }
             let error = std::io::Error::last_os_error();
             match error.raw_os_error() {
-                Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => {
+                Some(libc::EAGAIN) => {
                     let mut pollfd = libc::pollfd {
                         fd: self.fd.as_raw_fd(),
                         events: libc::POLLOUT,

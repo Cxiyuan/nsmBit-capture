@@ -80,9 +80,7 @@ fn put_config(daemon: &Daemon, body: &[u8]) -> Response {
     let text = match std::str::from_utf8(body) {
         Ok(text) => text,
         Err(_) => {
-            return error_response(ApiError::invalid_config(
-                "request body must be UTF-8 TOML",
-            ));
+            return error_response(ApiError::invalid_config("request body must be UTF-8 TOML"));
         }
     };
 

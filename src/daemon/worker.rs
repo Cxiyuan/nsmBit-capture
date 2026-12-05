@@ -168,7 +168,9 @@ impl Worker {
     }
 
     pub fn request_stop(&mut self) {
-        let _ = self.control.rpc(&json!({ "op": "stop" }), Duration::from_secs(2));
+        let _ = self
+            .control
+            .rpc(&json!({ "op": "stop" }), Duration::from_secs(2));
         // SIGTERM is the documented cooperative stop signal; the worker's
         // handler finalises files and exits 0. Sending it after the control
         // message is harmless if the worker already started stopping.
