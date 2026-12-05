@@ -61,9 +61,10 @@ impl SessionInfo {
         start: SystemTime,
         elapsed: Duration,
     ) -> Result<(), ProbeError> {
-        self.write(&self.render(stats, start, None, elapsed.as_secs(), None, None))
+        self.write(&self.render(stats, start, None, elapsed.as_secs(), None, None, 0))
     }
 
+    /// Final metadata without a shutdown backlog count (schema-v1 callers).
     pub fn write_final(
         &self,
         stats: &CaptureStats,
@@ -72,12 +73,38 @@ impl SessionInfo {
         exit_reason: &str,
         error: Option<&str>,
     ) -> Result<(), ProbeError> {
+        self.write_final_with_shutdown(stats, start, end, exit_reason, error, 0)
+    }
+
+    /// Final metadata with the number of records that were still queued when
+    /// the capture stopped and could not be written to the pcapng file
+    /// (issue #4). The count is reported under `stats.shutdown_drops`; it is
+    /// separate from `stats.drops` (kernel ring-buffer drops plus malformed
+    /// userspace records) so existing consumers keep their accounting.
+    pub fn write_final_with_shutdown(
+        &self,
+        stats: &CaptureStats,
+        start: SystemTime,
+        end: SystemTime,
+        exit_reason: &str,
+        error: Option<&str>,
+        shutdown_drops: u64,
+    ) -> Result<(), ProbeError> {
         let duration = end
             .duration_since(start)
             .unwrap_or(Duration::ZERO)
             .as_secs();
-        self.write(&self.render(stats, start, Some(end), duration, Some(exit_reason), error))
+        self.write(&self.render(
+            stats,
+            start,
+            Some(end),
+            duration,
+            Some(exit_reason),
+            error,
+            shutdown_drops,
+        ))
     }
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &self,
         stats: &CaptureStats,
@@ -86,6 +113,7 @@ impl SessionInfo {
         duration_seconds: u64,
         exit_reason: Option<&str>,
         error: Option<&str>,
+        shutdown_drops: u64,
     ) -> Value {
         json!({
             "schema_version": SCHEMA_VERSION,
@@ -104,6 +132,7 @@ impl SessionInfo {
                 "packets": stats.packets,
                 "bytes": stats.bytes,
                 "drops": stats.drops,
+                "shutdown_drops": shutdown_drops,
                 "duration_seconds": duration_seconds,
             },
             "exit_reason": exit_reason,

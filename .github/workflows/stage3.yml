@@ -1,0 +1,246 @@
+name: Stage 3
+
+on:
+  pull_request:
+    branches-ignore:
+      - engine-zeek
+      - engine-suricata
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage3-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  stage3-config:
+    name: stage3-config (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Runs as the unprivileged runner user. Every case is --check-config
+      # only: no XDP, no interface lookup, no root, no capture artefacts.
+      # Covers the multi-port matrix, the 192MB aggregate ring budget and the
+      # P2 #5 stats_path symlink/directory/FIFO/non-writable regressions.
+      - name: Run multi-port config and P2 #5 matrix
+        run: |
+          set -o pipefail
+          umask 077
+          python3 tests/e2e/stage3_config.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" 2>&1 | tee stage3-config.log
+
+      - name: Upload config evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage3-config
+          artifacts-dir: artifacts
+          log-file: stage3-config.log
+          artifact-path: |
+            artifacts/
+            stage3-config.log
+
+  stage3-multi:
+    name: stage3-multi (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Test-only ENOSPC observer: waits for the real kernel ENOSPC on one
+      # port's pcapng fd, then releases a test-owned tmpfs filler once so the
+      # terminal meta can be written on the same small filesystem. It never
+      # fakes the errno and never touches captured data.
+      - name: Build the pcapng ENOSPC fixture
+        run: |
+          set -euo pipefail
+          cc -shared -fPIC -O2 -o "$RUNNER_TEMP/pcapng_enospc.so" \
+            tests/e2e/pcapng_enospc.c
+
+      # Two and three independent veth pairs send distinct numbered UDP frames
+      # concurrently; every output must contain exactly its own frames and
+      # every port has its own meta/stats schema. Failure isolation injects a
+      # missing interface, a real XDP attach conflict and a missing output
+      # directory, one port at a time. P2 #10 covers both single-port write
+      # failures: a stats journal tmpfs filled to ENOSPC, and an output pcapng
+      # on a 4 MiB tmpfs filled to ENOSPC. In both cases the other port must
+      # keep capturing with intact files. ring-budget-start is run here with
+      # the debug binary too, so the 85% near-limit report exists for both
+      # debug and release.
+      - name: Run two-port, three-port, failure and ring-budget scenarios
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage3_multi.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario two-port \
+            --scenario three-port \
+            --scenario failure-isolation \
+            --scenario write-failure-isolation \
+            --scenario pcapng-write-isolation \
+            --scenario ring-budget-start \
+            --pcapng-enospc "$RUNNER_TEMP/pcapng_enospc.so" \
+            --build-label debug \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "stage3-multi-${{ matrix.os }}.log"
+
+      - name: Upload multi-port evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage3-multi-${{ matrix.os }}
+          artifacts-dir: artifacts
+          log-file: stage3-multi-${{ matrix.os }}.log
+          artifact-path: |
+            artifacts/
+            stage3-multi-${{ matrix.os }}.log
+
+  stage3-resource:
+    name: stage3-resource (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      # Resource limits apply to the shipped (release) binary.
+      - name: Build release nsmbit
+        run: cargo build --release --locked --bin nsmbit
+
+      # Test-only environmental fixtures. They inject resident memory and CPU
+      # load (and nothing else); the real guards and finalisation run unchanged.
+      - name: Build test-only RSS and CPU pressure libraries
+        run: |
+          set -euo pipefail
+          cc -shared -fPIC -O2 -o "$RUNNER_TEMP/rss_pressure.so" \
+            tests/e2e/rss_pressure.c
+          cc -shared -fPIC -O2 -pthread -o "$RUNNER_TEMP/cpu_pressure.so" \
+            tests/e2e/cpu_pressure.c
+
+      # Accepted aggregate ring configurations must really start (128+64 and
+      # 3x64 = 192MB) with RSS below 512 MiB; 2x128MB is rejected by the config
+      # job. RSS over the hard limit must stop all ports with exit 5; CPU over
+      # the two-core budget must stop all ports with exit_reason=resource_limit.
+      # P2 #11 keeps both accepted configurations under sustained traffic for
+      # several seconds and records the RSS peak/headroom; a peak at or above
+      # 85% of 512 MiB is flagged in the log and results.json, never hidden.
+      # ring-budget-start runs here with the release binary and in stage3-multi
+      # with the debug binary, so both peaks are reported.
+      - name: Run ring-budget, aggregate RSS, sustained RSS and CPU scenarios
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage3_multi.py \
+            --nsmbit "$PWD/target/release/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario ring-budget-start \
+            --scenario rss-sustained \
+            --scenario rss-aggregate \
+            --scenario cpu-aggregate \
+            --rss-preload "$RUNNER_TEMP/rss_pressure.so" \
+            --cpu-preload "$RUNNER_TEMP/cpu_pressure.so" \
+            --build-label release \
+            --os-label "ubuntu-24.04-resource" 2>&1 | tee stage3-resource.log
+
+      - name: Upload resource evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage3-resource
+          artifacts-dir: artifacts
+          log-file: stage3-resource.log
+          artifact-path: |
+            artifacts/
+            stage3-resource.log
+
+  stage3-shutdown-drops:
+    name: stage3-shutdown-drops (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build release nsmbit
+        run: cargo build --release --locked --bin nsmbit
+
+      # Test-only slow output device: delays write(2) on regular files so the
+      # bounded 250ms drain cannot empty a full 128MB ring. Product code is
+      # unchanged; every write still reaches the kernel.
+      - name: Build the slow-write fixture
+        run: |
+          set -euo pipefail
+          cc -shared -fPIC -O2 -o "$RUNNER_TEMP/slow_write.so" \
+            tests/e2e/slow_write.c
+
+      # P2 #4 regression: 70000 x 2048-byte frames fill the 128MB ring while
+      # the consumer is frozen; on SIGTERM the records left after the bounded
+      # drain and producer detach must be counted as stats.shutdown_drops in
+      # the summary, meta and stats stop event, with an explicit warning.
+      - name: Run the shutdown-drops regression
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage3_multi.py \
+            --nsmbit "$PWD/target/release/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario shutdown-drops \
+            --slow-write "$RUNNER_TEMP/slow_write.so" \
+            --os-label "ubuntu-24.04-shutdown-drops" 2>&1 | tee stage3-shutdown-drops.log
+
+      - name: Upload shutdown-drops evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage3-shutdown-drops
+          artifacts-dir: artifacts
+          log-file: stage3-shutdown-drops.log
+          artifact-path: |
+            artifacts/
+            stage3-shutdown-drops.log

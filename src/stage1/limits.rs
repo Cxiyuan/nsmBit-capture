@@ -23,6 +23,25 @@ use crate::error::{internal, io as io_error, ProbeError};
 
 pub const MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Aggregate ring-buffer budget for one multi-port process.
+///
+/// Each capture port loads its own eBPF object with its own ring buffer, so
+/// the memory cost is the sum of the configured rings. Measurements for a
+/// single 128 MiB ring show ~278 MiB RSS, i.e. the ring is resident roughly
+/// twice (consumer and producer mappings) plus the process baseline. Two
+/// 128 MiB rings would therefore exceed the 512 MiB hard limit, so the
+/// aggregate ring sum is capped at 192 MiB: this allows e.g. 128+64 or
+/// 3 x 64 MiB, while 2 x 128 MiB is rejected at configuration time instead of
+/// starting a capture that would immediately hit the memory limit. The
+/// resident set is still checked against [`MEMORY_LIMIT_BYTES`] at runtime and
+/// the capture stops safely if that hard limit is crossed.
+pub const MULTI_RING_BUDGET_BYTES: u64 = 192 * 1024 * 1024;
+
+/// CPU hard limit from the product budget (two cores for the whole capture
+/// process). The multi-port monitor warns above 80% and stops all ports after
+/// three consecutive one-second samples above the limit.
+pub const CPU_BUDGET_CORES: f64 = 2.0;
+
 pub const RESERVE_MIN_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 pub const RESERVE_DIVISOR: u64 = 10;
 

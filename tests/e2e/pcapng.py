@@ -66,8 +66,55 @@ def parse_blocks(data):
     return blocks
 
 
-def parse_pcapng(path):
-    blocks = read_blocks(path)
+def parse_blocks_prefix(data):
+    """Parse blocks but tolerate one truncated block at the very end.
+
+    A product write failure (for example ENOSPC while an Enhanced Packet Block
+    is being written) can leave the last block incomplete. The complete blocks
+    before it are still the captured data; this reader returns them plus a
+    ``truncated`` flag instead of rejecting the whole file. Corruption inside a
+    complete block is still an error.
+    """
+    blocks = []
+    offset = 0
+    truncated = False
+    while offset < len(data):
+        if len(data) - offset < 12:
+            truncated = True
+            break
+        block_type, total_length = struct.unpack_from("<II", data, offset)
+        if total_length < 12:
+            raise PcapNgError(
+                "pcapng block at offset {} has invalid length {}".format(
+                    offset, total_length
+                )
+            )
+        if total_length % 4 != 0:
+            raise PcapNgError(
+                "pcapng block at offset {} length {} is not a multiple of four".format(
+                    offset, total_length
+                )
+            )
+        if offset + total_length > len(data):
+            truncated = True
+            break
+        trailing_length = struct.unpack_from(
+            "<I", data, offset + total_length - 4
+        )[0]
+        if trailing_length != total_length:
+            raise PcapNgError(
+                "pcapng block at offset {} trailer {} does not match length {}".format(
+                    offset, trailing_length, total_length
+                )
+            )
+        blocks.append(
+            (block_type, data[offset + 8 : offset + total_length - 4])
+        )
+        offset += total_length
+    return blocks, truncated
+
+
+def info_from_blocks(blocks):
     result = {"has_shb": False, "interfaces": [], "packets": []}
 
     for index, (block_type, body) in enumerate(blocks):
@@ -114,3 +161,21 @@ def parse_pcapng(path):
     if not result["interfaces"]:
         raise PcapNgError("file has no interface description block")
     return result
+
+
+def parse_pcapng(path):
+    """Strictly parse a finished pcapng; any truncated block is an error."""
+    return info_from_blocks(read_blocks(path))
+
+
+def parse_pcapng_prefix(path):
+    """Parse complete blocks and report a tolerated trailing truncation.
+
+    Returns ``(info, truncated)``. The failed-write test uses this to prove the
+    packets that the product counted in stats/meta are present on disk even
+    when the very last block was cut off by ENOSPC.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    blocks, truncated = parse_blocks_prefix(data)
+    return info_from_blocks(blocks), truncated
