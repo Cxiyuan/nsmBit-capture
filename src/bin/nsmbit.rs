@@ -3,7 +3,7 @@
 use clap::{CommandFactory, FromArgMatches};
 
 use nsmbit_probe::model::{RING_BUFFER_BYTES_MAX, STAGE1_RING_BUFFER_BYTES};
-use nsmbit_probe::stage1::cli::{ExplicitFlags, Cli};
+use nsmbit_probe::stage1::cli::{Cli, ExplicitFlags};
 use nsmbit_probe::stage1::{self, RingBufferObject};
 
 /// The eBPF objects embedded in this binary. Each one is the same program with

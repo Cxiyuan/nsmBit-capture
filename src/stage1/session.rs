@@ -142,7 +142,10 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
         None => None,
     };
 
-    let iface = match (&args.iface, file.as_ref().and_then(|file| file.iface.as_ref())) {
+    let iface = match (
+        &args.iface,
+        file.as_ref().and_then(|file| file.iface.as_ref()),
+    ) {
         (Some(iface), _) => iface.clone(),
         (None, Some(iface)) => iface.clone(),
         (None, None) => {
@@ -153,7 +156,10 @@ fn build_config(args: &CaptureArgs, explicit: &ExplicitFlags) -> Result<Config, 
     };
     net::validate_iface_name(&iface)?;
 
-    let output = match (&args.output, file.as_ref().and_then(|file| file.output.as_ref())) {
+    let output = match (
+        &args.output,
+        file.as_ref().and_then(|file| file.output.as_ref()),
+    ) {
         (Some(output), _) => output.clone(),
         (None, Some(output)) => output.clone(),
         (None, None) => {

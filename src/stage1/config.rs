@@ -48,8 +48,12 @@ pub struct FileConfig {
 
 /// Loads and parses a TOML configuration file.
 pub fn load(path: &Path) -> Result<FileConfig, ProbeError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| usage(format!("cannot read config file {}: {error}", path.display())))?;
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        usage(format!(
+            "cannot read config file {}: {error}",
+            path.display()
+        ))
+    })?;
     toml::from_str(&text)
         .map_err(|error| usage(format!("invalid config file {}: {error}", path.display())))
 }
@@ -59,7 +63,9 @@ pub fn max_file_size(value: &str) -> Result<u64, ProbeError> {
     let bytes = limits::parse_byte_size(value)
         .map_err(|error| usage(format!("config key `max_file_size`: {error}")))?;
     if bytes == 0 {
-        return Err(usage("config key `max_file_size` must be greater than zero"));
+        return Err(usage(
+            "config key `max_file_size` must be greater than zero",
+        ));
     }
     if bytes > MAX_FILE_SIZE_BYTES_DEFAULT * 1024 {
         return Err(usage(format!(
