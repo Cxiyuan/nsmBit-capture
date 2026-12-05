@@ -325,7 +325,8 @@ fn resolve_stats(
     };
 
     if let Some(path) = &path {
-        if path == output || path == meta_path {
+        let stats_path = path.as_path();
+        if stats_path == output || stats_path == meta_path {
             return Err(usage(
                 "the stats path must differ from the output and from the derived .meta.json path",
             ));
