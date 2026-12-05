@@ -49,6 +49,7 @@ pub struct EffectivePort {
     pub output: PathBuf,
     pub snaplen: u32,
     pub ring_buffer: u32,
+    pub stats_enabled: bool,
     pub stats: Option<PathBuf>,
 }
 
@@ -62,6 +63,7 @@ pub struct Effective {
     pub max_file_size: u64,
     pub reserve_size: Option<u64>,
     pub stats_interval: Duration,
+    pub stats_enabled: bool,
     pub stats: Option<PathBuf>,
     pub filter: Option<PacketFilter>,
     pub veth: Option<VethPlan>,
@@ -167,7 +169,8 @@ impl Effective {
                     Some(value) => config::ring_buffer(value)?,
                     None => STAGE1_RING_BUFFER_BYTES,
                 };
-                let stats = resolve_stats_path(port.stats, &port.stats_path, &port.output, &label)?;
+                let (stats_enabled, stats) =
+                    resolve_stats_path(port.stats, &port.stats_path, &port.output, &label)?;
                 if veth.is_none() {
                     if let Some(expression) = port.filter.as_deref() {
                         PacketFilter::parse(expression).map_err(|error| {
@@ -180,6 +183,7 @@ impl Effective {
                     output: port.output.clone(),
                     snaplen,
                     ring_buffer,
+                    stats_enabled,
                     stats,
                 });
             }
@@ -194,6 +198,7 @@ impl Effective {
                 max_file_size,
                 reserve_size,
                 stats_interval: Duration::from_secs(stats_interval_seconds),
+                stats_enabled: first.stats_enabled,
                 stats: first.stats,
                 filter: None,
                 veth,
@@ -228,7 +233,8 @@ impl Effective {
             None => STAGE1_RING_BUFFER_BYTES,
         };
 
-        let stats = resolve_stats_path(file.stats, &file.stats_path, &output, "config")?;
+        let (stats_enabled, stats) =
+            resolve_stats_path(file.stats, &file.stats_path, &output, "config")?;
 
         let filter = if veth.is_some() {
             None
@@ -251,6 +257,7 @@ impl Effective {
             max_file_size,
             reserve_size,
             stats_interval: Duration::from_secs(stats_interval_seconds),
+            stats_enabled,
             stats: stats.clone(),
             filter,
             veth,
@@ -259,6 +266,7 @@ impl Effective {
                 output,
                 snaplen,
                 ring_buffer,
+                stats_enabled,
                 stats,
             }],
             multi_port: false,
@@ -271,21 +279,17 @@ fn resolve_stats_path(
     stats_path: &Option<PathBuf>,
     output: &Path,
     label: &str,
-) -> Result<Option<PathBuf>, ProbeError> {
-    let path = match (stats, stats_path) {
+) -> Result<(bool, Option<PathBuf>), ProbeError> {
+    let (enabled, path) = match (stats, stats_path) {
         (Some(false), Some(_)) => {
             return Err(usage(format!(
                 "{label} sets `stats = false` but also sets `stats_path`; remove one of them"
             )));
         }
-        (Some(true), None) => {
-            return Err(usage(format!(
-                "{label} sets `stats = true` but has no `stats_path`; add `stats_path` or set \
-                 `stats = false`"
-            )));
-        }
-        (_, Some(path)) => Some(path.clone()),
-        (_, None) => None,
+        (Some(false), None) => (false, None),
+        (Some(true), None) => (true, None),
+        (_, None) => (false, None),
+        (_, Some(path)) => (true, Some(path.clone())),
     };
     if let Some(path) = &path {
         let meta = output.with_extension("meta.json");
@@ -296,7 +300,7 @@ fn resolve_stats_path(
             )));
         }
     }
-    Ok(path)
+    Ok((enabled, path))
 }
 
 /// Settings captured at worker startup that a reload is compared against.
@@ -315,6 +319,7 @@ pub struct Baseline {
     pub engines: Vec<(String, String)>,
     pub queue_depth: usize,
     pub mtu_check: bool,
+    pub stats_enabled: bool,
     pub stats: Option<PathBuf>,
     pub multi_port: bool,
 }
@@ -346,6 +351,7 @@ impl Baseline {
             engines,
             queue_depth,
             mtu_check,
+            stats_enabled: effective.stats_enabled,
             stats: effective.stats.clone(),
             multi_port: effective.multi_port,
         }
@@ -368,7 +374,7 @@ impl Baseline {
         if self.ring_buffer != candidate.ring_buffer {
             fields.push("ring_buffer");
         }
-        if self.stats != candidate.stats {
+        if self.stats != candidate.stats || self.stats_enabled != candidate.stats_enabled {
             fields.push("stats_path");
         }
         if self.multi_port != candidate.multi_port {

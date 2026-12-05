@@ -419,19 +419,26 @@ fn build_config(
         ));
     }
 
-    let base_stats = resolve_stats(args, explicit, file, &output, &base_meta_path)?;
+    let (base_stats_enabled, base_stats) =
+        resolve_stats(args, explicit, file, &output, &base_meta_path, args.daemon_session)?;
 
     let (output, meta_path, stats_json) = if args.daemon_session {
         // Daemon sessions get a unique file set. The pcapng/meta names come
         // from the configured output; the stats journal is written directly to
-        // the configured `stats_path` with the session suffix (or derived from
-        // output only when no stats_path is configured). No hard link is used,
+        // the configured `stats_path` with the session suffix, or derived from
+        // output when `stats = true` has no `stats_path`. No hard link is used,
         // so stats may live on a different filesystem.
         let named_output = hot::session_output_path(&output, &session_id);
         let meta_path = SessionInfo::meta_path_for(&named_output);
-        let stats_json = base_stats
-            .as_ref()
-            .map(|configured| hot::session_stats_path(Some(configured), &output, &session_id));
+        let stats_json = if base_stats_enabled {
+            Some(hot::session_stats_path(
+                base_stats.as_deref(),
+                &output,
+                &session_id,
+            ))
+        } else {
+            None
+        };
         (named_output, meta_path, stats_json)
     } else {
         (output, base_meta_path, base_stats)
@@ -469,28 +476,37 @@ fn resolve_stats(
     file: Option<&FileConfig>,
     output: &Path,
     meta_path: &Path,
-) -> Result<Option<PathBuf>, ProbeError> {
-    let path = if args.no_stats {
-        None
+    allow_derived: bool,
+) -> Result<(bool, Option<PathBuf>), ProbeError> {
+    let (enabled, path) = if args.no_stats {
+        (false, None)
     } else if explicit.stats_json {
-        args.stats_json.clone()
+        (true, args.stats_json.clone())
     } else {
         match file {
-            None => None,
+            None => (false, None),
             Some(file) => match (file.stats, &file.stats_path) {
                 (Some(false), Some(_)) => {
                     return Err(usage(
                         "config sets `stats = false` but also sets `stats_path`; remove one of them",
                     ));
                 }
+                (Some(false), None) => (false, None),
                 (Some(true), None) => {
-                    return Err(usage(
-                        "config sets `stats = true` but has no `stats_path`; add `stats_path` or \
-                         set `stats = false`",
-                    ));
+                    if allow_derived {
+                        // Daemon sessions derive foo.<id>.stats.jsonl from the
+                        // output; the foreground CLI keeps its documented
+                        // requirement to name stats_path explicitly.
+                        (true, None)
+                    } else {
+                        return Err(usage(
+                            "config sets `stats = true` but has no `stats_path`; add `stats_path` or \
+                             set `stats = false`",
+                        ));
+                    }
                 }
-                (_, Some(path)) => Some(path.clone()),
-                (_, None) => None,
+                (_, Some(path)) => (true, Some(path.clone())),
+                (_, None) => (false, None),
             },
         }
     };
@@ -511,7 +527,7 @@ fn resolve_stats(
         }
     }
 
-    Ok(path)
+    Ok((enabled, path))
 }
 
 /// Resolves the userspace filter from `--no-filter`, `--filter` or the file.
