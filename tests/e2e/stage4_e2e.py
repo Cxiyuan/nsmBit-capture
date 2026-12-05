@@ -162,6 +162,7 @@ class Context:
             os.path.abspath(args.frame_counter) if args.frame_counter else None
         )
         self.suffix = "{:04x}".format(os.getpid() & 0xFFFF)
+        self.frame_seq = 0
         self.scratch = tempfile.mkdtemp(prefix="nsmbit-stage4-")
         os.chmod(self.scratch, 0o700)
 
@@ -321,6 +322,11 @@ class EngineTopology:
         run(["ip", "link", "set", self.peer_if, "netns", self.ns])
         run(["ip", "link", "set", "dev", self.host_if, "mtu", str(self.mtu)])
         run(self._ns("ip", "link", "set", "dev", self.peer_if, "mtu", str(self.mtu)))
+        # The engine copy keeps the captured destination MAC. Give the peer the
+        # same MAC so it sees PACKET_HOST (like the stage-1 VLAN fixture) and a
+        # VLAN tag is not affected by a foreign-MAC receive path.
+        run(self._ns("ip", "link", "set", "dev", self.peer_if,
+                     "address", base.HOST_MAC))
         for key in ("net.ipv6.conf.all.disable_ipv6",
                     "net.ipv6.conf.default.disable_ipv6"):
             run(self._ns("sysctl", "-w", "{}={}".format(key, 1)))
@@ -353,7 +359,11 @@ class Scenario:
 
     def __init__(self, context, tag):
         self.context = context
-        self.mirror = VethTopology(context, tag, mtu=9000)
+        # The mirror side is a test fixture. A 21000-byte MTU keeps a
+        # 9000-byte tagged frame away from the MTU boundary, matching the
+        # stage-1 pcapng VLAN fixture; the engine veths keep the required
+        # 9000-byte MTU.
+        self.mirror = VethTopology(context, tag, mtu=21000)
         self.engines = [
             EngineTopology(context, 0, "nsmbit-zeek", mtu=9000),
             EngineTopology(context, 1, "nsmbit-suricata", mtu=9000),
@@ -857,7 +867,11 @@ def udp_ipv4_frame(destination_mac, source_mac, source, dst, sport, dport,
 
 
 def send_frames_from_mirror(context, topology, frames, tag, interval=0.0):
-    frame_dir = context.art("frames-{}-{}".format(tag, context.suffix))
+    # A fresh directory per call: reusing a tag would leave stale *.bin files
+    # from an earlier batch and send them again.
+    context.frame_seq += 1
+    frame_dir = context.art(
+        "frames-{}-{}-{:03d}".format(tag, context.suffix, context.frame_seq))
     os.makedirs(frame_dir, mode=0o700, exist_ok=True)
     os.chmod(frame_dir, 0o700)
     for index, frame in enumerate(frames):
@@ -1253,8 +1267,8 @@ def run_filter_matrix(context, archive):
     tag = "s4f-{}".format(archive)
     try:
         scenario.create_all()
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         cases = filter_matrix_frames(destination, source)
         frames = [case["frame"] for case in cases]
         expected_passed = [case["frame"] for case in cases if case["send"]]
@@ -1302,7 +1316,7 @@ def run_filter_matrix(context, archive):
             check(int(engines[name]["sent"]) == len(expected_passed),
                   "{}: engine {} sent {}, expected {}".format(
                       tag, name, engines[name]["sent"], len(expected_passed)))
-        assert_engine_conservation(engines, len(frames), tag)
+        assert_engine_conservation(engines, len(expected_passed), tag)
         for receiver in receivers:
             assert_receiver_matches(receiver, expected_passed, tag)
         info = assert_pcapng_frames(output, expected_archive, label=tag)
@@ -1355,8 +1369,8 @@ def scenario_truncated_header(context):
     tag = "s4x-truncated"
     try:
         scenario.create_all()
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         payload = payload_for("TRUNC", 0, 12)
         transport = udp_transport(5555, 40000, payload)
         packet = ipv4_packet(
@@ -1444,8 +1458,8 @@ def scenario_vlan_jumbo(context):
     tag = "s4v-jumbo"
     try:
         scenario.create_all()
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         cases = [
             ("untagged", ()),
             ("vlan", ((ETH_P_8021Q, 100),)),
@@ -1554,8 +1568,8 @@ def scenario_timestamp(context):
     frame_count = 600
     try:
         scenario.create_all()
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         frames = []
         sha_to_sequence = {}
         for sequence in range(frame_count):
@@ -1763,8 +1777,8 @@ def scenario_missing_engine(context):
     tag = "s4m-missing-engine"
     try:
         scenario.create_all(skip_engine=1)
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         frames = [
             udp_ipv4_frame(
                 destination, source, IN_SRC, IN_DST, 41000, 42000,
@@ -1842,8 +1856,8 @@ def scenario_both_engine_failure(context):
         # this scenario really exercises "both aggregate veths are absent".
         scenario.engines[0].destroy()
         scenario.engines[1].destroy()
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         frames = [
             udp_ipv4_frame(
                 destination, source, IN_SRC, IN_DST, 41000, 42000,
@@ -1907,8 +1921,8 @@ def scenario_engine_removal(context):
     tag = "s4r-removal"
     try:
         scenario.create_all()
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         frames = [
             udp_ipv4_frame(
                 destination, source, IN_SRC, IN_DST, 41000, 42000,
@@ -1980,8 +1994,8 @@ def scenario_mtu_mismatch(context):
     tag = "s4u-mtu"
     try:
         scenario.create_all(engine_mtus=[1500, 1500])
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         small = [
             udp_ipv4_frame(
                 destination, source, IN_SRC, IN_DST, 41000, 42000,
@@ -2126,8 +2140,8 @@ def scenario_backpressure(context):
         scenario.start_capture(config, tag, env=env)
         scenario.capture.wait_startup(30)
         scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
-        destination = mac_bytes("02:00:00:00:00:01")
-        source = mac_bytes("02:00:00:00:00:02")
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
         frames = [
             udp_ipv4_frame(
                 destination, source, IN_SRC, IN_DST, 41000, 42000,
@@ -2204,8 +2218,8 @@ def run_flood(context, scenario, frame_len, seconds, rate_pps):
     engine_frame = scenario.mirror.ns_if
     command = [
         "ip", "netns", "exec", scenario.mirror.ns,
-        context.raw_flood, engine_frame, scenario.mirror.ns_mac,
-        scenario.mirror.host_mac, str(frame_len), str(seconds),
+        context.raw_flood, engine_frame, base.NS_MAC,
+        base.HOST_MAC, str(frame_len), str(seconds),
     ]
     if rate_pps:
         command.append(str(rate_pps))
