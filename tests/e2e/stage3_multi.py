@@ -27,15 +27,29 @@ Scenarios:
                      documented exit 4 and `xdp off` hint; the already-running
                      capture's files are not deleted;
                  (c) a port whose output directory does not exist fails that
-                     port only (exit 2); the other port keeps capturing.
+                     port only (exit 2); the other port keeps capturing;
+                 (d) P2 #10 (issue #10) a port whose stats journal lives on a
+                     small tmpfs that is filled while both ports capture stops
+                     that port only (exit_reason=error, explicit meta error,
+                     finalised pcapng); the other port keeps capturing after
+                     it and its files are complete and not deleted.
   ring-budget-start
                  the accepted aggregate ring configurations really start and
                  report their capacities: 128MB+64MB and 3 x 64MB. Process
                  RSS is sampled after startup against the 512 MiB hard limit.
+  rss-sustained  P2 #11 (issue #11): 128MB+64MB and 3 x 64MB start and keep
+                 receiving sustained traffic for several seconds while the
+                 process RSS is sampled. The peak, the 512 MiB headroom and
+                 the percentage of the hard limit are reported; a peak at or
+                 above 90% is flagged explicitly (not hidden, not relaxed).
+                 The hard assertion remains peak < 512 MiB.
   rss-aggregate  a test-only LD_PRELOAD fixture makes the process resident set
                  exceed 512 MiB; the aggregate guard must stop all ports with
                  exit 5, a message that names the memory hard limit, and
-                 terminal meta/pcapng files. No silent stop.
+                 terminal meta/pcapng files. Every port must report the
+                 multi-port `resource_limit` exit reason (the single-port
+                 stage-1 rss-guard keeps the stage-1 `error` contract and is
+                 intentionally not changed here). No silent stop.
   cpu-aggregate  a test-only LD_PRELOAD fixture burns CPU in several threads;
                  the aggregate monitor must stop all ports with exit 5 after
                  three one-second samples above the two-core budget and write
@@ -46,18 +60,22 @@ Scenarios:
                  (a slow output device) so the bounded 250ms drain cannot empty
                  the ring. The records left after the producer is detached must
                  be counted as stats.shutdown_drops in the summary, meta and
-                 stats stop event, with the warning on stderr. The fixture
-                 changes storage timing only; the product code under test is
-                 unchanged.
+                 stats stop event, with the warning on stderr. The total is
+                 conserved: captured + shutdown_drops + kernel_drops +
+                 user_drops + filtered must equal the number of frames sent
+                 (P2 #9, issue #9). The fixture changes storage timing only;
+                 the product code under test is unchanged.
 
 There is no skip path. Failures leave logs, pcapng/meta/stats and JSON
 evidence in the artifact directory.
 """
 
 import argparse
+import errno
 import glob
 import json
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -94,6 +112,26 @@ CUSTOM_ETHERTYPE = 0x88B5
 SHUTDOWN_SEND_COUNT = 70000
 SHUTDOWN_FRAME_LEN = 2048
 SHUTDOWN_SLOW_WRITE_US = "500"
+
+# P2 #10 (issue #10): one port's stats journal is placed on a tiny tmpfs that
+# is filled while both ports are capturing. The port must fail only itself
+# with exit_reason=error, keep its finalised pcapng and write a terminal meta;
+# the other port must keep capturing and keep all of its data.
+WRITE_FAILURE_A_FRAMES = 15
+WRITE_FAILURE_A_EXTRA_FRAMES = 10
+WRITE_FAILURE_B_FRAMES = 12
+WRITE_FAILURE_TMPFS_SIZE = "3m"
+WRITE_FAILURE_FILL_BLOCK = 64 * 1024
+
+# P2 #11 (issue #11): sustained traffic for several seconds while the process
+# RSS is sampled. The aggregate hard limit stays 512 MiB; >= 90% is reported
+# as a warning and in results.json, never silently dropped.
+RSS_SUSTAINED_FRAMES = 8000
+RSS_SUSTAINED_INTERVAL_SECONDS = 0.001
+RSS_SUSTAINED_MIN_SECONDS = 5.0
+RSS_SUSTAINED_FRAME_LEN = 512
+RSS_NEAR_LIMIT_RATIO = 0.90
+RSS_SAMPLE_INTERVAL_SECONDS = 0.05
 
 
 class Context:
@@ -931,6 +969,202 @@ def scenario_failure_isolation(context):
     }
 
 
+def mount_tmpfs(path, size):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    run(["mount", "-t", "tmpfs", "-o", "size={}".format(size), "tmpfs", path])
+
+
+def fill_filesystem(path, name):
+    """Fill a tmpfs to ENOSPC with an explicit block loop.
+
+    Using a small, test-owned tmpfs makes the failure reproducible on any
+    runner instead of depending on the machine's real disk filling up.
+    """
+    target = os.path.join(path, name)
+    descriptor = os.open(
+        target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    block = b"\0" * WRITE_FAILURE_FILL_BLOCK
+    try:
+        while True:
+            try:
+                written = os.write(descriptor, block)
+            except OSError as error:
+                if error.errno == errno.ENOSPC:
+                    break
+                raise
+            check(written > 0,
+                  "short write while filling {}".format(path))
+    finally:
+        os.close(descriptor)
+    status = os.statvfs(path)
+    free = status.f_bavail * status.f_frsize
+    check(free == 0,
+          "the tmpfs at {} still has {} free bytes after filling".format(
+              path, free))
+
+
+def _write_failure_isolation_case(context):
+    """P2 #10: one port's stats journal hits ENOSPC; the other port continues.
+
+    The failing port's output stays on the normal filesystem, so its final
+    pcapng and terminal meta can still be written (the product persists
+    captured data first). Its stats journal lives on a 3 MiB tmpfs that is
+    filled after both ports have captured their first frames; the next
+    periodic stats write fails with ENOSPC.
+    """
+    topology_a = PortTopology(context, "wa", 0)
+    topology_b = PortTopology(context, "wb", 1)
+    capture = None
+    mounted = False
+    stats_dir = context.art("failure-write-stats")
+    try:
+        topology_a.create()
+        topology_b.create()
+        mount_tmpfs(stats_dir, WRITE_FAILURE_TMPFS_SIZE)
+        mounted = True
+
+        output_a = context.art("failure-write-a.pcapng")
+        stats_a = context.art("failure-write-a.stats.jsonl")
+        output_b = context.art("failure-write-b.pcapng")
+        stats_b = os.path.join(stats_dir, "failure-write-b.stats.jsonl")
+        ports = [
+            base_port(topology_a, output_a, stats_a),
+            base_port(topology_b, output_b, stats_b),
+        ]
+        config_path = write_multi_config(
+            context, "failure-write.toml", ports,
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+        )
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("failure-write.log"),
+        )
+        startups = wait_for_startups(
+            capture, [topology_a.host_if, topology_b.host_if])
+        modes = {
+            topology_a.host_if: startups[topology_a.host_if].get("mode"),
+            topology_b.host_if: startups[topology_b.host_if].get("mode"),
+        }
+
+        frames_a = [
+            udp_frame(topology_a, 0, seq)
+            for seq in range(WRITE_FAILURE_A_FRAMES)
+        ]
+        frames_b = [
+            udp_frame(topology_b, 1, seq)
+            for seq in range(WRITE_FAILURE_B_FRAMES)
+        ]
+        dir_a = write_frame_dir(
+            context, "failure-write-a.frames", frames_a)
+        dir_b = write_frame_dir(
+            context, "failure-write-b.frames", frames_b)
+        send_frame_dirs(
+            context, [topology_a, topology_b], [dir_a, dir_b],
+            "failure-write")
+        wait_for_port_packets(capture, topology_a.host_if,
+                              WRITE_FAILURE_A_FRAMES)
+        wait_for_port_packets(capture, topology_b.host_if,
+                              WRITE_FAILURE_B_FRAMES)
+
+        check(os.path.isfile(stats_b),
+              "the port B stats journal was not created on the tmpfs")
+        events_b = stage1.read_events(stats_b)
+        check(events_b and events_b[0].get("event") == "start",
+              "the port B stats journal has no start event before the "
+              "failure injection")
+        fill_filesystem(stats_dir, "filler.bin")
+
+        # B must stop itself; the multi-port process must stay alive for A.
+        def port_b_finished():
+            if capture.process.poll() is not None:
+                raise Failure(
+                    "the multi-port capture exited with code {} before the "
+                    "failing port wrote its meta:\n{}".format(
+                        capture.process.returncode, capture.log()))
+            return os.path.isfile(meta_path(output_b))
+
+        wait_until(
+            port_b_finished, 30,
+            "port {} to stop after its stats journal hit ENOSPC".format(
+                topology_b.host_if))
+        check(capture.process.poll() is None,
+              "the port B stats write failure stopped the whole multi-port "
+              "capture:\n{}".format(capture.log()))
+
+        # Preserve the failing port's journal before the tmpfs is unmounted.
+        snapshot_b = context.art("failure-write-b.stats.snapshot.jsonl")
+        shutil.copyfile(stats_b, snapshot_b)
+
+        # A must still be capturing after B failed: send more frames and
+        # require its packet counter to advance to the full total.
+        frames_a_extra = [
+            udp_frame(topology_a, 0, WRITE_FAILURE_A_FRAMES + seq)
+            for seq in range(WRITE_FAILURE_A_EXTRA_FRAMES)
+        ]
+        dir_a_extra = write_frame_dir(
+            context, "failure-write-a-extra.frames", frames_a_extra)
+        send_frame_dirs(
+            context, [topology_a], [dir_a_extra], "failure-write-extra")
+        total_a = WRITE_FAILURE_A_FRAMES + WRITE_FAILURE_A_EXTRA_FRAMES
+        wait_for_port_packets(capture, topology_a.host_if, total_a)
+
+        capture.send_signal(signal.SIGTERM)
+        code = capture.wait(90)
+        log = capture.log()
+        check(code == 5,
+              "the multi-port capture exited {}, expected 5 after one port's "
+              "stats write failed:\n{}".format(code, log))
+        check("cannot append to stats event file" in log,
+              "the stats write failure is not reported:\n{}".format(log))
+        check(stats_b in log,
+              "the stats write failure does not name the failing port's "
+              "journal {}:\n{}".format(stats_b, log))
+        assert_aggregate(log, 2, 2, 1, 5, 2 * RING_64)
+
+        meta_b = stage1.assert_final_meta(
+            meta_path(output_b), WRITE_FAILURE_B_FRAMES, "error",
+            modes[topology_b.host_if], topology_b.host_if,
+            expected_ring_bytes=RING_64, expect_error=True,
+        )
+        check("stats event file" in (meta_b.get("error") or ""),
+              "the failing port's meta does not explain the stats write "
+              "failure: {!r}".format(meta_b.get("error")))
+        info_b = parse_pcapng(output_b)
+        check(len(info_b["packets"]) == WRITE_FAILURE_B_FRAMES,
+              "the failing port's pcapng has {} packets, expected {}".format(
+                  len(info_b["packets"]), WRITE_FAILURE_B_FRAMES))
+        check(not partial_paths(output_b),
+              "the failing port left partial pcapng files after ENOSPC")
+
+        # The healthy port keeps all of its data and no file is deleted.
+        meta_a = assert_port_output(
+            topology_a, output_a, stats_a, modes[topology_a.host_if],
+            total_a, RING_64, 0)
+        for required in (output_a, meta_path(output_a), stats_a):
+            check(os.path.isfile(required),
+                  "the healthy port's file {} was deleted".format(required))
+        check(os.path.isfile(snapshot_b)
+              and os.path.getsize(snapshot_b) > 0,
+              "the failing port's stats journal snapshot is missing")
+        return {
+            "exit": code,
+            "failing_iface": topology_b.host_if,
+            "failing_exit_reason": meta_b.get("exit_reason"),
+            "failing_packets": WRITE_FAILURE_B_FRAMES,
+            "healthy_iface": meta_a.get("interface"),
+            "healthy_packets": total_a,
+            "stats_failure": "tmpfs ENOSPC",
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        if mounted:
+            base.run_quiet(["umount", "-l", stats_dir])
+        topology_a.destroy()
+        topology_b.destroy()
+
+
 def scenario_ring_budget_start(context):
     two = run_multi_case(
         context, "rb2", counts=[1, 1], rings=[RING_128, RING_64])
@@ -944,6 +1178,244 @@ def scenario_ring_budget_start(context):
           "3x64MB total is {}, expected {}".format(
               three["ring_total"], MULTI_RING_BUDGET))
     return {"two_ports": two, "three_ports": three}
+
+
+def start_raw_senders(context, topologies, frame_paths, count, interval, tag):
+    """Start one sustained sender per port; return (processes, handles)."""
+    processes = []
+    handles = []
+    try:
+        for index, (topology, frame_path) in enumerate(
+            zip(topologies, frame_paths)
+        ):
+            log_path = context.art(
+                "sustained-{}-sender-{}.log".format(tag, index))
+            handle = base.open_private_log(log_path)
+            command = [
+                "ip", "netns", "exec", topology.ns,
+                sys.executable, NET_HELPER, "send-raw",
+                "--iface", topology.ns_if,
+                "--frame-file", frame_path,
+                "--count", str(count),
+                "--interval", "{:.4f}".format(interval),
+            ]
+            print("+ {}".format(" ".join(command)), flush=True)
+            processes.append(subprocess.Popen(
+                command, stdout=handle, stderr=subprocess.STDOUT))
+            handles.append((handle, log_path))
+        return processes, handles
+    except BaseException:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        for handle, _log_path in handles:
+            if not handle.closed:
+                handle.close()
+        raise
+
+
+def run_sustained_rss_case(context, tag, rings):
+    """P2 #11: sustained traffic while sampling the process RSS peak.
+
+    The aggregate ring is fixed at 192 MiB by the config matrix (128+64 or
+    3x64). Each port sends 8000 frames over ~8 s. RSS is sampled every 50 ms
+    for the whole send window; the peak, headroom and percentage of the
+    512 MiB hard limit are reported. >= 90% is an explicit warning in the log
+    and in results.json, never hidden; the hard assertion stays "< 512 MiB".
+    """
+    topologies = [
+        PortTopology(context, tag, index) for index in range(len(rings))
+    ]
+    capture = None
+    try:
+        for topology in topologies:
+            topology.create()
+
+        outputs = []
+        stats_paths = []
+        ports = []
+        frame_paths = []
+        for index, (topology, ring) in enumerate(zip(topologies, rings)):
+            output = context.art(
+                "rss-sustained-{}-{}.pcapng".format(tag, index))
+            stats_path = context.art(
+                "rss-sustained-{}-{}.stats.jsonl".format(tag, index))
+            outputs.append(output)
+            stats_paths.append(stats_path)
+            ports.append(base_port(topology, output, stats_path, ring=ring))
+            payload = b"NSMRS" + bytes(
+                ((index * 31 + offset) & 0xFF)
+                for offset in range(RSS_SUSTAINED_FRAME_LEN - 14 - 6))
+            frame = base.ethernet_frame(
+                topology.host_mac, topology.ns_mac, CUSTOM_ETHERTYPE,
+                payload)
+            check(len(frame) == RSS_SUSTAINED_FRAME_LEN,
+                  "internal error: sustained frame is {} bytes".format(
+                      len(frame)))
+            frame_path = context.art(
+                "rss-sustained-{}-{}.frame.bin".format(tag, index))
+            write_bytes(frame_path, frame)
+            frame_paths.append(frame_path)
+
+        config_path = write_multi_config(
+            context, "rss-sustained-{}.toml".format(tag), ports,
+            {"duration": 120, "reserve_size": "0", "stats_interval": 1},
+        )
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("rss-sustained-{}.log".format(tag)),
+        )
+        ifaces = [topology.host_if for topology in topologies]
+        startups = wait_for_startups(capture, ifaces)
+        modes = {}
+        for index, topology in enumerate(topologies):
+            fields = startups[topology.host_if]
+            check(fields.get("backend") == "aya",
+                  "{} sustained startup backend is {!r}".format(
+                      topology.host_if, fields.get("backend")))
+            check(fields.get("ring_buffer_bytes") == str(rings[index]),
+                  "{} sustained ring_buffer_bytes is {!r}, expected "
+                  "{}".format(
+                      topology.host_if, fields.get("ring_buffer_bytes"),
+                      rings[index]))
+            modes[topology.host_if] = fields.get("mode")
+
+        baseline = stage1.process_rss_mib(capture.pid)
+        check(baseline is not None,
+              "VmRSS is unavailable for pid {}".format(capture.pid))
+        peak = baseline
+        samples = 0
+        started = time.monotonic()
+        senders, handles = start_raw_senders(
+            context, topologies, frame_paths, RSS_SUSTAINED_FRAMES,
+            RSS_SUSTAINED_INTERVAL_SECONDS, tag)
+        try:
+            while True:
+                rss = stage1.process_rss_mib(capture.pid)
+                if rss is not None:
+                    peak = max(peak, rss)
+                    samples += 1
+                if not any(process.poll() is None for process in senders):
+                    break
+                if time.monotonic() - started > 120:
+                    for process in senders:
+                        if process.poll() is None:
+                            process.kill()
+                    raise Failure(
+                        "sustained senders did not finish within 120s")
+                time.sleep(RSS_SAMPLE_INTERVAL_SECONDS)
+            elapsed = time.monotonic() - started
+            for index, (process, handle, log_path) in enumerate(handles):
+                try:
+                    code = process.wait(timeout=30)
+                finally:
+                    if not handle.closed:
+                        handle.close()
+                check(code == 0,
+                      "port {} sustained sender exited {}:\n{}".format(
+                          index, code, base.read_text(log_path)))
+        finally:
+            for process in senders:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            for handle, _log_path in handles:
+                if not handle.closed:
+                    handle.close()
+
+        rss = stage1.process_rss_mib(capture.pid)
+        if rss is not None:
+            peak = max(peak, rss)
+        check(elapsed >= RSS_SUSTAINED_MIN_SECONDS,
+              "sustained traffic lasted {:.2f}s, expected at least "
+              "{}s".format(elapsed, RSS_SUSTAINED_MIN_SECONDS))
+        check(samples >= 50,
+              "only {} RSS samples were taken during {:.2f}s of sustained "
+              "traffic".format(samples, elapsed))
+
+        for index, topology in enumerate(topologies):
+            wait_for_port_packets(
+                capture, topology.host_if, RSS_SUSTAINED_FRAMES)
+
+        capture.send_signal(signal.SIGTERM)
+        code = capture.wait(120)
+        log = capture.log()
+        check(code == 0,
+              "sustained-rss {} exited {}, expected 0:\n{}".format(
+                  tag, code, log))
+        assert_aggregate(
+            log, len(rings), len(rings), 0, 0, sum(rings))
+
+        details = []
+        for index, topology in enumerate(topologies):
+            info = parse_pcapng(outputs[index])
+            check(len(info["packets"]) == RSS_SUSTAINED_FRAMES,
+                  "{} sustained pcapng has {} packets, expected {}".format(
+                      outputs[index], len(info["packets"]),
+                      RSS_SUSTAINED_FRAMES))
+            meta = stage1.assert_final_meta(
+                meta_path(outputs[index]), RSS_SUSTAINED_FRAMES, "signal",
+                modes[topology.host_if], topology.host_if,
+                expected_ring_bytes=rings[index], expected_snaplen=9000,
+            )
+            stage1.assert_stats_events(
+                stats_paths[index], meta, "signal", RSS_SUSTAINED_FRAMES)
+            details.append({
+                "iface": topology.host_if,
+                "ring_bytes": rings[index],
+                "packets": RSS_SUSTAINED_FRAMES,
+                "session_id": meta.get("session_id"),
+            })
+
+        ratio_percent = peak / MEMORY_LIMIT_MIB * 100.0
+        headroom_mib = MEMORY_LIMIT_MIB - peak
+        near_limit = peak >= MEMORY_LIMIT_MIB * RSS_NEAR_LIMIT_RATIO
+        check(peak < MEMORY_LIMIT_MIB,
+              "sustained RSS peak {:.1f} MiB reached the {} MiB hard limit "
+              "with rings {}; the 192 MiB aggregate ring is not safe under "
+              "traffic".format(peak, MEMORY_LIMIT_MIB, rings))
+        message = (
+            "[RSS] {} rings={} traffic={:.1f}s samples={} peak={:.1f}MiB "
+            "({:.1f}% of {}MiB) headroom={:.1f}MiB".format(
+                tag, rings, elapsed, samples, peak, ratio_percent,
+                MEMORY_LIMIT_MIB, headroom_mib))
+        if near_limit:
+            message += (
+                " [WARN] peak is at or above {}% of the hard limit; report "
+                "to PM/audit, do not treat as healthy headroom".format(
+                    int(RSS_NEAR_LIMIT_RATIO * 100)))
+        print(message, flush=True)
+        return {
+            "rings": rings,
+            "traffic_seconds": round(elapsed, 2),
+            "samples": samples,
+            "baseline_rss_mib": round(baseline, 2),
+            "peak_rss_mib": round(peak, 2),
+            "memory_limit_mib": MEMORY_LIMIT_MIB,
+            "headroom_mib": round(headroom_mib, 2),
+            "ratio_percent": round(ratio_percent, 2),
+            "near_limit_warning": near_limit,
+            "ports": details,
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        for topology in topologies:
+            topology.destroy()
+
+
+def scenario_rss_sustained(context):
+    two = run_sustained_rss_case(
+        context, "rs2", rings=[RING_128, RING_64])
+    three = run_sustained_rss_case(
+        context, "rs3", rings=[RING_64, RING_64, RING_64])
+    return {
+        "128_plus_64": two,
+        "3x64": three,
+        "near_limit": (
+            two["near_limit_warning"] or three["near_limit_warning"]),
+    }
 
 
 def _start_limited_case(context, tag, env, ifaces_count=2):
@@ -1048,16 +1520,17 @@ def scenario_rss_aggregate(context):
     reasons = []
     for meta in result["metas"]:
         reason = meta.get("exit_reason")
-        check(reason in ("resource_limit", "error"),
-              "rss-aggregate meta exit_reason is {!r}".format(reason))
-        if reason == "error":
-            check("resident memory" in (meta.get("error") or "").lower(),
-                  "rss-aggregate error meta does not explain the memory "
-                  "stop: {!r}".format(meta.get("error")))
+        # P2 #8 (issue #8): every multi-port RSS breach must use the
+        # multi-port `resource_limit` contract, not the single-port `error`
+        # contract. The single-port stage-1 rss-guard deliberately keeps
+        # `exit_reason: error` (stage-1 contract) and is not changed here.
+        check(reason == "resource_limit",
+              "rss-aggregate meta exit_reason is {!r}, expected "
+              "resource_limit".format(reason))
+        check(meta.get("error") is None,
+              "rss-aggregate clean resource stop carries error {!r}".format(
+                  meta.get("error")))
         reasons.append(reason)
-    # The aggregate monitor is the multi-port-only path; when it wins the race
-    # against the per-port health check the reason is resource_limit. Both are
-    # safe-stop paths and neither may be silent.
     return {
         "exit": code,
         "exit_reasons": reasons,
@@ -1165,6 +1638,8 @@ def scenario_shutdown_drops(context):
                   summary.get("reason")))
         shutdown_drops = int(summary.get("shutdown_drops", "-1"))
         kernel_drops = int(summary.get("kernel_drops", "-1"))
+        user_drops = int(summary.get("user_drops", "-1"))
+        filtered = int(summary.get("filtered", "-1"))
         captured = int(summary.get("packets", "-1"))
         check(shutdown_drops > 0,
               "shutdown-drops counted 0 records although the 128MB ring was "
@@ -1172,11 +1647,27 @@ def scenario_shutdown_drops(context):
         check(kernel_drops > 0,
               "shutdown-drops did not overflow the 128MB ring "
               "(kernel_drops={}):\n{}".format(kernel_drops, log))
-        check(captured + shutdown_drops + kernel_drops
-              <= SHUTDOWN_SEND_COUNT,
-              "shutdown-drops accounting exceeds the {} frames sent: "
-              "captured={} shutdown_drops={} kernel_drops={}".format(
-                  SHUTDOWN_SEND_COUNT, captured, shutdown_drops, kernel_drops))
+        # P2 #9 (issue #9): the total must be conserved. This case has no
+        # filter and no malformed records, so filtered and user_drops are 0;
+        # every one of the 70000 frames must end up in exactly one counter.
+        # Asserting only `shutdown_drops > 0` would hide a missing accounting
+        # path, so the equality is checked directly.
+        check(user_drops == 0,
+              "shutdown-drops user_drops is {} without malformed records:\n{}"
+              .format(user_drops, log))
+        check(filtered == 0,
+              "shutdown-drops filtered is {} without a filter:\n{}".format(
+                  filtered, log))
+        accounted = (captured + shutdown_drops + kernel_drops
+                     + user_drops + filtered)
+        check(accounted == SHUTDOWN_SEND_COUNT,
+              "shutdown-drops total is not conserved: captured={} + "
+              "shutdown_drops={} + kernel_drops={} + user_drops={} + "
+              "filtered={} == {}, expected {} (sent). Lost {} frame(s):\n{}"
+              .format(
+                  captured, shutdown_drops, kernel_drops, user_drops, filtered,
+                  accounted, SHUTDOWN_SEND_COUNT,
+                  SHUTDOWN_SEND_COUNT - accounted, log))
 
         meta = stage1.assert_final_meta(
             stage1.meta_path(output), captured, "signal", fields["mode"],
@@ -1192,6 +1683,11 @@ def scenario_shutdown_drops(context):
         check(stop["stats"]["shutdown_drops"] == shutdown_drops,
               "stats stop shutdown_drops {} differs from the summary {}".format(
                   stop["stats"]["shutdown_drops"], shutdown_drops))
+        check(stop["stats"]["shutdown_drops"]
+              == meta["stats"]["shutdown_drops"],
+              "stats stop shutdown_drops {} differs from meta {}".format(
+                  stop["stats"]["shutdown_drops"],
+                  meta["stats"]["shutdown_drops"]))
         for event in events:
             if isinstance(event.get("stats"), dict):
                 check(isinstance(event["stats"].get("shutdown_drops"), int),
@@ -1222,7 +1718,9 @@ SCENARIOS = {
     "two-port": scenario_two_port,
     "three-port": scenario_three_port,
     "failure-isolation": scenario_failure_isolation,
+    "write-failure-isolation": _write_failure_isolation_case,
     "ring-budget-start": scenario_ring_budget_start,
+    "rss-sustained": scenario_rss_sustained,
     "rss-aggregate": scenario_rss_aggregate,
     "cpu-aggregate": scenario_cpu_aggregate,
     "shutdown-drops": scenario_shutdown_drops,

@@ -19,7 +19,13 @@ Coverage:
     accepted (192MB), per-port ring sizes reported;
   * P2 #5 regression: stats_path that is a symlink, a directory, a FIFO or an
     existing non-writable regular file is exit 2; a normal existing stats file
-    is config_ok and is not truncated or modified.
+    is config_ok and is not truncated or modified;
+  * P2 #7 (issue #7) regression: a root:root 0600 stats file created by a
+    `sudo nsmbit capture` must be exit 2 with an owner/current-uid message and
+    a "run --check-config with the same privileges (for example sudo)" hint
+    when checked as the unprivileged runner user, and config_ok when the same
+    check runs under sudo. A genuinely unwritable parent directory (runner
+    user, mode 0500) still exits 2: the fix must not relax real failures.
 """
 
 import argparse
@@ -188,8 +194,8 @@ def assert_multi_ok(stdout, expected_ports, expected_total):
 
 def record(name, arguments, expected_code, stdout_contains=(),
            stderr_contains=(), cwd=None, outputs=(), stats_paths=(),
-           ok_assert=None):
-    command = [BINARY] + arguments
+           ok_assert=None, prefix=()):
+    command = list(prefix) + [BINARY] + arguments
     print("+ {}".format(" ".join(command)), flush=True)
     result = subprocess.run(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -234,7 +240,7 @@ def record(name, arguments, expected_code, stdout_contains=(),
 
 def check_config(name, config_path, expected_code=0, extra=(),
                  stdout_contains=(), stderr_contains=(), cwd=None,
-                 outputs=(), stats_paths=(), ok_assert=None):
+                 outputs=(), stats_paths=(), ok_assert=None, prefix=()):
     arguments = ["capture", "--config", config_path, "--check-config"]
     arguments.extend(extra)
     return record(
@@ -245,7 +251,30 @@ def check_config(name, config_path, expected_code=0, extra=(),
         outputs=outputs,
         stats_paths=stats_paths,
         ok_assert=ok_assert,
+        prefix=prefix,
     )
+
+
+def _run_checked(command, description):
+    result = subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    check(result.returncode == 0,
+          "{} failed with exit {}:\nstdout:\n{}\nstderr:\n{}".format(
+              description, result.returncode, result.stdout, result.stderr))
+    return result
+
+
+def require_sudo():
+    check(shutil.which("sudo") is not None,
+          "the root-created stats case needs sudo, but it is not installed")
+    result = subprocess.run(
+        ["sudo", "-n", "true"], stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+    )
+    check(result.returncode == 0,
+          "passwordless sudo is required for the root-created stats case:\n"
+          "stdout:\n{}\nstderr:\n{}".format(result.stdout, result.stderr))
 
 
 def main():
@@ -802,6 +831,95 @@ def main():
                   "--check-config modified the non-writable stats file")
         finally:
             os.chmod(readonly, 0o600)
+
+        # ---------------------------------------------------------------
+        # P2 #7 (issue #7): a stats file created by a privileged capture
+        # (root:root 0600) is rejected for the unprivileged runner user with
+        # an ownership/current-uid explanation and a sudo hint; the same
+        # check under sudo is config_ok. The fix must not relax a genuinely
+        # unwritable parent directory either (case below). Neither run may
+        # truncate or modify the existing stats file.
+        # ---------------------------------------------------------------
+        require_sudo()
+        root_owned_stats = os.path.join(
+            workspace, "p2-root-owned.stats.jsonl")
+        root_owned_seed = os.path.join(workspace, "p2-root-owned.seed")
+        write_text_private(root_owned_seed, "root-owned-stats-content\n")
+        _run_checked(["sudo", "-n", "cp", root_owned_seed, root_owned_stats],
+                     "create the root-owned stats file")
+        _run_checked(["sudo", "-n", "chown", "root:root", root_owned_stats],
+                     "chown the root-owned stats file")
+        _run_checked(["sudo", "-n", "chmod", "0600", root_owned_stats],
+                     "chmod the root-owned stats file")
+        root_stat = os.stat(root_owned_stats)
+        check(root_stat.st_uid == 0,
+              "the stats file owner is uid {}, expected 0".format(
+                  root_stat.st_uid))
+        check((root_stat.st_mode & 0o777) == 0o600,
+              "the stats file mode is {:o}, expected 600".format(
+                  root_stat.st_mode & 0o777))
+        check(os.geteuid() != root_stat.st_uid,
+              "internal error: the check user is root, so the P2 #7 case "
+              "cannot exercise the ownership mismatch")
+        root_owned_output = os.path.join(workspace, "p2-root-owned.pcapng")
+        root_owned_config = write_config(
+            workspace, "p2-root-owned-stats",
+            single_toml(
+                root_owned_output,
+                "stats = true\nstats_path = {}\n".format(
+                    toml_string(root_owned_stats)),
+            ),
+        )
+        check_config(
+            "p2-stats-root-owned-unprivileged", root_owned_config, 2,
+            stderr_contains=[
+                "owner uid 0",
+                "current uid",
+                "same privileges",
+                "sudo",
+                root_owned_stats,
+            ],
+            outputs=[root_owned_output],
+        )
+        check_config(
+            "p2-stats-root-owned-sudo", root_owned_config, 0,
+            prefix=["sudo", "-n"],
+            stdout_contains=[
+                "config_ok",
+                "stats_jsonl={}".format(root_owned_stats),
+            ],
+            outputs=[root_owned_output],
+        )
+        root_content = _run_checked(
+            ["sudo", "-n", "cat", root_owned_stats],
+            "read back the root-owned stats file",
+        ).stdout
+        check(root_content == "root-owned-stats-content\n",
+              "--check-config modified the root-owned stats file: {!r}".format(
+                  root_content))
+
+        # A genuinely unwritable parent directory (runner user, mode 0500)
+        # still exits 2: the ownership hint must not relax real failures.
+        locked_parent = os.path.join(workspace, "p2-locked-parent")
+        os.makedirs(locked_parent, mode=0o700, exist_ok=True)
+        os.chmod(locked_parent, 0o500)
+        try:
+            locked_stats = os.path.join(locked_parent, "events.jsonl")
+            locked_config = write_config(
+                workspace, "p2-locked-parent",
+                single_toml(
+                    p2_output,
+                    "stats = true\nstats_path = {}\n".format(
+                        toml_string(locked_stats)),
+                ),
+            )
+            check_config(
+                "p2-stats-parent-not-writable", locked_config, 2,
+                stderr_contains=["stats directory", "not writable"],
+                outputs=[p2_output],
+            )
+        finally:
+            os.chmod(locked_parent, 0o700)
 
         # Multi-port variant: a symlinked stats path on one port is rejected
         # before any port is started, and the other port's paths are untouched.
