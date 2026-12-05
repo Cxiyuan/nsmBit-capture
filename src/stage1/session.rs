@@ -903,7 +903,7 @@ fn capture_loop(
             }
             return Err(error);
         }
-        if file_limit_reached {
+        if file_limit_reached.get() {
             return Ok(ExitReason::FileSize);
         }
         if let Some(reason) = stop_reason {
