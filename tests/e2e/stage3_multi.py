@@ -389,6 +389,17 @@ def toml_value(value):
     return json.dumps(value)
 
 
+def write_text_private(path, text):
+    descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(text)
+
+
 def write_multi_config(context, name, ports, shared):
     lines = []
     for key, value in shared.items():
@@ -400,7 +411,7 @@ def write_multi_config(context, name, ports, shared):
             lines.append("{} = {}".format(key, toml_value(value)))
     text = "\n".join(lines) + "\n"
     path = context.art(name)
-    stage1.write_text_private(path, text)
+    write_text_private(path, text)
     return path
 
 

@@ -353,7 +353,7 @@ def main():
 
         def assert_overrides(stdout):
             lines, aggregate = assert_multi_ok(
-                stdout, 2, 2 * 64 * 1024 * 1024)
+                stdout, 2, 192 * 1024 * 1024)
             check(lines[0].get("snaplen") == "9000",
                   "port 1 snaplen is {!r}, expected the per-port 9000".format(
                       lines[0].get("snaplen")))
