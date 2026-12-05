@@ -166,7 +166,12 @@ pub(super) fn run(
 
         for (iface, outcome) in outcomes {
             match outcome {
-                Ok(code) => codes.push(code),
+                Ok(code) => {
+                    if code != 0 {
+                        failed += 1;
+                    }
+                    codes.push(code);
+                }
                 Err(error) => {
                     eprintln!("error: capture port {iface}: {error}");
                     codes.push(error.exit_code());
