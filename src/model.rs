@@ -137,12 +137,8 @@ impl CaptureCounters {
             passed: self.passed.saturating_sub(previous.passed),
             filtered: self.filtered.saturating_sub(previous.filtered),
             non_ip: self.non_ip.saturating_sub(previous.non_ip),
-            non_ip_dropped: self
-                .non_ip_dropped
-                .saturating_sub(previous.non_ip_dropped),
-            parse_failure: self
-                .parse_failure
-                .saturating_sub(previous.parse_failure),
+            non_ip_dropped: self.non_ip_dropped.saturating_sub(previous.non_ip_dropped),
+            parse_failure: self.parse_failure.saturating_sub(previous.parse_failure),
             parse_failure_dropped: self
                 .parse_failure_dropped
                 .saturating_sub(previous.parse_failure_dropped),

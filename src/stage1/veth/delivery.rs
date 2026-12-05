@@ -77,8 +77,7 @@ impl GlobalCounters {
     }
 
     fn add_delta(&self, delta: CaptureCounters) {
-        self.evaluated
-            .fetch_add(delta.evaluated, Ordering::Relaxed);
+        self.evaluated.fetch_add(delta.evaluated, Ordering::Relaxed);
         self.passed.fetch_add(delta.passed, Ordering::Relaxed);
         self.filtered.fetch_add(delta.filtered, Ordering::Relaxed);
         self.no_ports.fetch_add(delta.no_ports, Ordering::Relaxed);

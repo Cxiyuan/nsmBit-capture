@@ -12,8 +12,7 @@ use crate::error::{interface, internal, permission, ProbeError};
 use crate::model::{
     CaptureCounters, Mode, XdpFilterConfig, XdpFilterMode, XdpFilterValue, XdpIpv6Addr,
     C_EVALUATED, C_FILTERED, C_NON_IP, C_NON_IP_DROPPED, C_NO_PORTS, C_PARSE_FAILURE,
-    C_PARSE_FAILURE_DROPPED, C_PASSED, C_TRUNCATED_HEADERS, RING_BUFFER_BYTES,
-    XDP_COUNTER_COUNT,
+    C_PARSE_FAILURE_DROPPED, C_PASSED, C_TRUNCATED_HEADERS, RING_BUFFER_BYTES, XDP_COUNTER_COUNT,
 };
 
 /// aya-backed capture session.
@@ -279,9 +278,9 @@ fn apply_filter(ebpf: &mut Ebpf, filter: &XdpFilterConfig) -> Result<(), ProbeEr
             .ok_or_else(|| internal("eBPF object is missing the `filter_config` map"))?;
         let mut config: Array<&mut MapData, XdpFilterValue> = Array::try_from(map)
             .map_err(|error| internal(format!("`filter_config` map type is invalid: {error}")))?;
-        config.set(0, filter.value(), 0).map_err(|error| {
-            internal(format!("failed to write the XDP filter mode: {error}"))
-        })?;
+        config
+            .set(0, filter.value(), 0)
+            .map_err(|error| internal(format!("failed to write the XDP filter mode: {error}")))?;
     }
 
     if filter.mode != XdpFilterMode::Symmetric {
@@ -297,7 +296,9 @@ fn apply_filter(ebpf: &mut Ebpf, filter: &XdpFilterConfig) -> Result<(), ProbeEr
         for (address, prefix) in &filter.nets_v4 {
             let key = Key::new(u32::from(*prefix), u32::from(*address).to_be());
             trie.insert(&key, 1u8, 0).map_err(|error| {
-                internal(format!("failed to insert {address}/{prefix} into `nets_v4`: {error}"))
+                internal(format!(
+                    "failed to insert {address}/{prefix} into `nets_v4`: {error}"
+                ))
             })?;
         }
     }
@@ -309,12 +310,11 @@ fn apply_filter(ebpf: &mut Ebpf, filter: &XdpFilterConfig) -> Result<(), ProbeEr
         let mut trie: LpmTrie<&mut MapData, XdpIpv6Addr, u8> = LpmTrie::try_from(map)
             .map_err(|error| internal(format!("`nets_v6` LPM trie is invalid: {error}")))?;
         for (address, prefix) in &filter.nets_v6 {
-            let key = Key::new(
-                u32::from(*prefix),
-                XdpIpv6Addr(address.octets()),
-            );
+            let key = Key::new(u32::from(*prefix), XdpIpv6Addr(address.octets()));
             trie.insert(&key, 1u8, 0).map_err(|error| {
-                internal(format!("failed to insert {address}/{prefix} into `nets_v6`: {error}"))
+                internal(format!(
+                    "failed to insert {address}/{prefix} into `nets_v6`: {error}"
+                ))
             })?;
         }
     }
@@ -327,7 +327,9 @@ fn apply_filter(ebpf: &mut Ebpf, filter: &XdpFilterConfig) -> Result<(), ProbeEr
             .map_err(|error| internal(format!("`ports` bitmap map is invalid: {error}")))?;
         for port in &filter.ports {
             ports.set(u32::from(*port), 1u8, 0).map_err(|error| {
-                internal(format!("failed to add port {port} to the XDP filter: {error}"))
+                internal(format!(
+                    "failed to add port {port} to the XDP filter: {error}"
+                ))
             })?;
         }
     }
@@ -340,7 +342,9 @@ fn apply_filter(ebpf: &mut Ebpf, filter: &XdpFilterConfig) -> Result<(), ProbeEr
             .map_err(|error| internal(format!("`protos` bitmap map is invalid: {error}")))?;
         for proto in &filter.protos {
             protos.set(u32::from(*proto), 1u8, 0).map_err(|error| {
-                internal(format!("failed to add protocol {proto} to the XDP filter: {error}"))
+                internal(format!(
+                    "failed to add protocol {proto} to the XDP filter: {error}"
+                ))
             })?;
         }
     }
