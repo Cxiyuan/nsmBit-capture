@@ -232,7 +232,11 @@ fn plan(
         };
 
         let config = build_config(args, explicit, Some(&synthetic)).map_err(|error| {
-            usage(format!("capture port #{} ({}): {error}", index + 1, port.iface))
+            usage(format!(
+                "capture port #{} ({}): {error}",
+                index + 1,
+                port.iface
+            ))
         })?;
         let object = objects
             .iter()

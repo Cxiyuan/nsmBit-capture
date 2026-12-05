@@ -67,7 +67,8 @@ stats_interval = 5
 # above with one [[capture]] table per mirror interface. Shared settings
 # (duration, max_file_size, snaplen, reserve_size, ring_buffer, stats_interval)
 # stay at the top level and act as defaults; snaplen, filter, ring_buffer,
-# stats and stats_path may be overridden inside a table.
+# stats and stats_path may be overridden inside a table. TOML requires those
+# shared keys to appear before the first [[capture]] table.
 #
 # Each port writes independent pcapng/meta/stats files and has its own ring
 # buffer. Duplicate interfaces and overlapping paths are rejected. The sum of
