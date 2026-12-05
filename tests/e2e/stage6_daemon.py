@@ -746,6 +746,8 @@ class SimpleVeth:
         self.ns = "ns6s{}{}".format(index, context.suffix)
         self.host_if = iface
         self.peer_if = "s6r{}{}".format(index, context.suffix)
+        # `send_frame`/`Flooder` address the peer end as `ns_if`.
+        self.ns_if = self.peer_if
         self.mtu = mtu
         self.created = False
 
