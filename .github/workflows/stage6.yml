@@ -1,0 +1,452 @@
+name: Stage 6
+
+on:
+  pull_request:
+    branches-ignore:
+      - engine-zeek
+      - engine-suricata
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage6-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  stage6-filter-contract:
+    name: stage6-filter-contract (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      # CIDR, inclusive port ranges, `|` OR lists, `!` negation, precedence,
+      # VLAN/QinQ inner parsing, legacy spelling compatibility, structured JSON
+      # and rejected invalid input. No root and no eBPF.
+      - name: Run filter grammar contract
+        run: |
+          set -o pipefail
+          cargo test --locked --test stage6_filter_contract 2>&1 | tee stage6-filter-contract.log
+
+      - name: Upload filter contract log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage6-filter-contract
+          path: stage6-filter-contract.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  stage6-hot-matrix:
+    name: stage6-hot-matrix (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      # Pins 06 section 5: every hot field is classified hot, every restart
+      # field is named explicitly, engine add/remove and filter<->veth are
+      # restart_required, and spelling a default does not force a restart.
+      - name: Run hot/restart classification matrix
+        run: |
+          set -o pipefail
+          cargo test --locked --test stage6_hot_matrix 2>&1 | tee stage6-hot-matrix.log
+
+      - name: Upload hot matrix log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage6-hot-matrix
+          path: stage6-hot-matrix.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  stage6-socket:
+    name: stage6-socket (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Run directory 0700, socket 0600/S_IFSOCK, no TCP listener, lock/PID
+      # 0600, unprivileged peer refused, symlink run directory refused, and a
+      # clean stop removes the socket/PID.
+      - name: Run socket and permission checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario socket-permissions \
+            --os-label "ubuntu-24.04-socket" 2>&1 | tee stage6-socket.log
+
+      - name: Upload socket evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-socket
+          artifacts-dir: artifacts
+          log-file: stage6-socket.log
+          artifact-path: |
+            artifacts/
+            stage6-socket.log
+
+  stage6-api:
+    name: stage6-api-lifecycle (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # status/version/start/stop/restart, 409 matrix, worker SIGKILL ->
+      # failed with no auto-restart, graceful finalisation, stop timeout without
+      # SIGKILL and retry, and the single-instance lock.
+      - name: Run API and lifecycle checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario api-lifecycle \
+            --os-label "ubuntu-24.04-api" 2>&1 | tee stage6-api.log
+
+      - name: Upload lifecycle evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-api
+          artifacts-dir: artifacts
+          log-file: stage6-api.log
+          artifact-path: |
+            artifacts/
+            stage6-api.log
+
+  stage6-config:
+    name: stage6-config-edit (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # GET TOML, valid PUT 0600 atomic replacement, invalid 400 without a
+      # write, symlink refusal, restart-only 422 details/persistence, restart
+      # applying the value, and 404 error bodies.
+      - name: Run configuration editing checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario config-edit \
+            --os-label "ubuntu-24.04-config" 2>&1 | tee stage6-config.log
+
+      - name: Upload configuration evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-config
+          artifacts-dir: artifacts
+          log-file: stage6-config.log
+          artifact-path: |
+            artifacts/
+            stage6-config.log
+
+  stage6-hot-userspace:
+    name: stage6-hot-userspace (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Userspace filter/stats interval/duration/max file size/reserve hot
+      # update with the same worker and session; an invalid update keeps the old
+      # filter working; the same pcapng contains the ordered traffic.
+      - name: Run userspace hot-reload checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario hot-userspace \
+            --os-label "ubuntu-24.04-hot-userspace" 2>&1 | tee stage6-hot-userspace.log
+
+      - name: Upload userspace hot-reload evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-hot-userspace
+          artifacts-dir: artifacts
+          log-file: stage6-hot-userspace.log
+          artifact-path: |
+            artifacts/
+            stage6-hot-userspace.log
+
+  stage6-hot-veth:
+    name: stage6-hot-veth (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Live XDP map updates for nets/ports/protos, non_ip, parse_failure and
+      # archive_filter with independent engine receivers; a rejected update
+      # keeps the old maps; engine add/remove and filter<->veth are 422.
+      - name: Run veth/XDP hot-reload checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario hot-veth \
+            --os-label "ubuntu-24.04-hot-veth" 2>&1 | tee stage6-hot-veth.log
+
+      - name: Upload veth hot-reload evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-hot-veth
+          artifacts-dir: artifacts
+          log-file: stage6-hot-veth.log
+          artifact-path: |
+            artifacts/
+            stage6-hot-veth.log
+
+  stage6-restart:
+    name: stage6-restart-sessions (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Session naming/correlation, old-session finalisation before the new
+      # one, no overwrite/mixing, and exact foreground --output paths.
+      - name: Run restart and new-session checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario restart-sessions \
+            --os-label "ubuntu-24.04-restart" 2>&1 | tee stage6-restart.log
+
+      - name: Upload restart evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-restart
+          artifacts-dir: artifacts
+          log-file: stage6-restart.log
+          artifact-path: |
+            artifacts/
+            stage6-restart.log
+
+  stage6-alias:
+    name: stage6-compat-alias (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap, nsmbit and nsmbit-probe
+        run: cargo build --locked --bin nsm-cap --bin nsmbit --bin nsmbit-probe
+
+      # Deprecated aliases stay usable and neither alias nor nsm-cap changes the
+      # foreground exact-output contract.
+      - name: Run compatibility alias smoke
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --nsmbit-probe "$PWD/target/debug/nsmbit-probe" \
+            --artifacts "$PWD/artifacts" \
+            --scenario compat-alias \
+            --os-label "ubuntu-24.04-alias" 2>&1 | tee stage6-alias.log
+
+      - name: Upload alias evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-alias
+          artifacts-dir: artifacts
+          log-file: stage6-alias.log
+          artifact-path: |
+            artifacts/
+            stage6-alias.log
+
+  stage6-multiport:
+    name: stage6-multiport-blocker (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # A valid `[[capture]]` multi-port TOML must start through the daemon API.
+      # This job is intentionally not weakened or skipped: a failure here is a
+      # product blocker and must stay red until the daemon supports multi-port.
+      - name: Run multi-port API start check
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario multiport \
+            --os-label "ubuntu-24.04-multiport" 2>&1 | tee stage6-multiport.log
+
+      - name: Upload multi-port evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-multiport
+          artifacts-dir: artifacts
+          log-file: stage6-multiport.log
+          artifact-path: |
+            artifacts/
+            stage6-multiport.log
+
+  stage6-stats-path:
+    name: stage6-stats-path-blocker (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # The configured stats_path must be the file the daemon actually writes.
+      # This job is intentionally not weakened or skipped: a failure here is a
+      # product blocker and must stay red until stats_path is honoured.
+      - name: Run custom stats_path check
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage6_daemon.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario stats-path \
+            --os-label "ubuntu-24.04-stats-path" 2>&1 | tee stage6-stats-path.log
+
+      - name: Upload stats path evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage6-stats-path
+          artifacts-dir: artifacts
+          log-file: stage6-stats-path.log
+          artifact-path: |
+            artifacts/
+            stage6-stats-path.log
