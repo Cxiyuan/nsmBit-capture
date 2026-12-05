@@ -35,7 +35,7 @@ use crate::capture::{
     request_resource_stop, require_root, resource_stop_kind, stop_requested, wall_clock_offset_ns,
     POLL_SLICE, STOP_KIND_CPU, STOP_KIND_DISK, STOP_KIND_MEMORY,
 };
-use crate::error::{interface, io as io_error, usage, ProbeError};
+use crate::error::{interface, internal, io as io_error, permission, usage, ProbeError};
 use crate::model::{
     parse_record, Mode, DEFAULT_SNAPLEN, MAX_SNAPLEN, MIN_SNAPLEN, STAGE1_RING_BUFFER_BYTES,
 };
@@ -76,6 +76,17 @@ enum ExitReason {
     /// Aggregate memory or CPU budget crossed while capturing several ports.
     ResourceLimit,
     Error,
+}
+
+/// How the capture loop ended.
+///
+/// `WriteFailed` is deliberately distinct from a generic error: a runtime
+/// pcapng write failure must keep the temporary file as a recoverable
+/// `.partial` and must not rename a potentially truncated file to the
+/// requested output path.
+enum LoopEnd {
+    Stopped(ExitReason),
+    WriteFailed(ProbeError),
 }
 
 impl ExitReason {
@@ -634,24 +645,47 @@ fn finish_session(
     mut journal: Option<StatsJournal>,
     stats: &mut CaptureStats,
     start_wall: SystemTime,
-    loop_result: Result<ExitReason, ProbeError>,
+    loop_result: Result<LoopEnd, ProbeError>,
     promisc_guard: Option<PromiscGuard>,
 ) -> i32 {
     let mut failures: Vec<ProbeError> = Vec::new();
-    let mut reason = match loop_result {
-        Ok(reason) => reason,
+    let (mut reason, writer) = match loop_result {
+        Ok(LoopEnd::Stopped(reason)) => (reason, Some(writer)),
+        Ok(LoopEnd::WriteFailed(error)) => {
+            // A runtime pcapng write failure (for example ENOSPC) leaves the
+            // file potentially ending in a truncated block. Keep it under its
+            // `.partial` name for recovery and never publish it under the
+            // requested output name.
+            let original = error.to_string();
+            let (partial_path, flush_failure) = writer.preserve_partial();
+            let mut message = format!(
+                "{original}; pcapng write failed at runtime, so the captured data was kept in the \
+                 partial file {} for recovery and was not published as {}",
+                partial_path.display(),
+                config.output.display()
+            );
+            if let Some(flush_error) = flush_failure {
+                message.push_str(&format!("; additionally: {flush_error}"));
+            }
+            eprintln!("warning: {message}");
+            failures.push(rewrap_error(error, message));
+            (ExitReason::Error, None)
+        }
         Err(error) => {
             failures.push(error);
-            ExitReason::Error
+            (ExitReason::Error, Some(writer))
         }
     };
 
-    // Persist captured data first: this is the stage-1 safe order, and a
-    // finalisation failure keeps the partial file instead of discarding it.
-    if let Err(error) = writer.finish() {
-        failures.push(error);
-        if reason != ExitReason::DiskFull {
-            reason = ExitReason::Error;
+    // Persist captured data first when no runtime write failure already
+    // decided how to keep it. `finish()` never publishes a file whose flush,
+    // sync or rename failed; it preserves the partial file instead.
+    if let Some(writer) = writer {
+        if let Err(error) = writer.finish() {
+            failures.push(error);
+            if reason != ExitReason::DiskFull {
+                reason = ExitReason::Error;
+            }
         }
     }
 
@@ -775,6 +809,16 @@ fn finish_session(
     );
 
     exit_code_for(reason, &failures)
+}
+
+fn rewrap_error(error: ProbeError, message: String) -> ProbeError {
+    match error {
+        ProbeError::Usage(_) => usage(message),
+        ProbeError::Permission(_) => permission(message),
+        ProbeError::Interface(_) => interface(message),
+        ProbeError::Io(_) => io_error(message),
+        ProbeError::Internal(_) => internal(message),
+    }
 }
 
 fn exit_code_for(reason: ExitReason, failures: &[ProbeError]) -> i32 {
@@ -904,7 +948,7 @@ fn capture_loop(
     stats: &mut CaptureStats,
     start: Instant,
     reserve_bytes: u64,
-) -> Result<ExitReason, ProbeError> {
+) -> Result<LoopEnd, ProbeError> {
     let offset_ns = wall_clock_offset_ns();
     let mut last_timestamp_ns = i64::MIN;
     let mut last_health_check = Instant::now();
@@ -994,20 +1038,16 @@ fn capture_loop(
         }
 
         if let Some(error) = write_error.take() {
-            // A failed write is usually ENOSPC; report it as disk_full when
-            // the reserve line has actually been crossed.
-            if let Ok(space) = limits::disk_space(output_parent(&config.output)) {
-                if space.free_bytes < reserve_bytes {
-                    return Ok(ExitReason::DiskFull);
-                }
-            }
-            return Err(error);
+            // A packet write failed at runtime (usually ENOSPC). The file may
+            // end in a truncated block, so `finish_session` must keep it as a
+            // `.partial` file instead of renaming it to the output path.
+            return Ok(LoopEnd::WriteFailed(error));
         }
         if file_limit_reached.get() {
-            return Ok(ExitReason::FileSize);
+            return Ok(LoopEnd::Stopped(ExitReason::FileSize));
         }
         if let Some(reason) = stop_reason {
-            return Ok(reason);
+            return Ok(LoopEnd::Stopped(reason));
         }
 
         let now = Instant::now();
@@ -1016,7 +1056,7 @@ fn capture_loop(
 
             let space = limits::disk_space(output_parent(&config.output))?;
             if space.free_bytes < reserve_bytes {
-                return Ok(ExitReason::DiskFull);
+                return Ok(LoopEnd::Stopped(ExitReason::DiskFull));
             }
 
             if let Some(rss) = limits::read_rss_bytes() {
@@ -1033,7 +1073,7 @@ fn capture_loop(
                         // finalises with the same reason.
                         eprintln!("warning: {message}; stopping all capture ports safely");
                         request_resource_stop(STOP_KIND_MEMORY);
-                        return Ok(ExitReason::ResourceLimit);
+                        return Ok(LoopEnd::Stopped(ExitReason::ResourceLimit));
                     }
                     // Single-port keeps the stage-1 contract: an explanatory
                     // error and `exit_reason: error` (covered by the rss-guard
@@ -1063,7 +1103,7 @@ fn capture_loop(
                 if let Err(error) = journal.stats(stats, elapsed_seconds) {
                     if let Ok(space) = limits::disk_space(output_parent(&config.output)) {
                         if space.free_bytes < reserve_bytes {
-                            return Ok(ExitReason::DiskFull);
+                            return Ok(LoopEnd::Stopped(ExitReason::DiskFull));
                         }
                     }
                     return Err(error);

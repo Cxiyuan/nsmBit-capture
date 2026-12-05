@@ -38,6 +38,11 @@ const EPB_FLAGS: u16 = 2;
 /// capture data on a disk-full or shutdown failure. The returned error names
 /// the surviving partial file so an operator can recover it; only `abort()`,
 /// used for sessions that never published user-visible data, removes it.
+///
+/// A packet write failure at runtime is similar but stricter:
+/// `preserve_partial()` keeps the file under its `.partial` name and never
+/// renames it, because the tail may contain a truncated block. The caller
+/// reports the partial path in the metadata/stats error.
 pub struct PcapNgWriter {
     out: Option<BufWriter<File>>,
     temp_path: PathBuf,
@@ -203,6 +208,36 @@ impl PcapNgWriter {
         })?;
         self.finished = true;
         Ok(())
+    }
+
+    /// Keeps the temporary file as the recoverable `.partial` capture without
+    /// renaming it to the requested final path.
+    ///
+    /// Used when a packet write failed at runtime (for example ENOSPC): the
+    /// bytes already in the file are the only copy of the captured traffic,
+    /// but the file may end in a truncated block, so it must not be published
+    /// under the requested name. The remaining buffered bytes are flushed and
+    /// synced on a best-effort basis; any flush/sync failure is returned so
+    /// the caller can report it. `finished = true` makes `Drop` leave the
+    /// partial file in place.
+    pub fn preserve_partial(mut self) -> (PathBuf, Option<ProbeError>) {
+        let mut failure = None;
+        if let Some(mut out) = self.out.take() {
+            if let Err(error) = out.flush() {
+                failure = Some(io_error(format!(
+                    "failed to flush partial pcapng {}: {error}",
+                    self.temp_path.display()
+                )));
+            } else if let Err(error) = out.get_ref().sync_all() {
+                failure = Some(io_error(format!(
+                    "failed to sync partial pcapng {}: {error}",
+                    self.temp_path.display()
+                )));
+            }
+            drop(out);
+        }
+        self.finished = true;
+        (self.temp_path.clone(), failure)
     }
 
     pub fn abort(mut self) {
