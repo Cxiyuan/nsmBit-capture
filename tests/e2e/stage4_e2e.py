@@ -45,11 +45,46 @@ Scenarios:
   vlan-jumbo           engine veth MTU 9000: 9000-byte untagged, VLAN and
                        QinQ frames arrive complete at both engines and in the
                        pcapng with tags byte-for-byte preserved.
+  multi-port           two `[[capture]]` mirror ports share one `[veth]`
+                       plan: both engines receive the full union, no frame
+                       crosses ports, each port has independent pcapng/meta/
+                       stats, and `veth_complete` conserves every frame. A
+                       missing second port fails only that port; the remaining
+                       port and both engines keep working (exit 4).
+  parse-failure-boundary
+                       declared IPv4 total length / IPv6 payload length that
+                       contradicts the frame is counted as parse_failure:
+                       dropped by default, forwarded with parse_failure=pass.
+                       A short IP header whose UDP bytes sit in Ethernet
+                       padding must be released as no_ports, never matched via
+                       the padding bytes.
+  mtu-boundary         required_mtu is snaplen-14: snaplen 9000 accepts veth
+                       MTU 8986 and 9000, rejects 8985 with the matching
+                       "needs at least 8986" hint; snaplen 1500 accepts 1486
+                       and rejects 1485 with an exact "mtu 1486" hint.
+  fatal-classification a removed engine veth: the frame that observes ENODEV
+                       is counted in send_errors, frames after `failed` in
+                       engine_failed_skipped, already-queued frames in
+                       shutdown_queue_dropped; the per-engine sum equals
+                       passed exactly.
+  enetdown-recovery    an administratively down engine veth is transient:
+                       one probe frame is send_errors, the path stays enabled,
+                       and after `ip link set up` the same process delivers
+                       again; only ENODEV/ENXIO permanently disable a path.
+  shutdown-backlog     64MB ring filled while the consumer is frozen, then
+                       SIGTERM+SIGCONT with a slow output device: captured +
+                       kernel drops + shutdown_drops is exact, and every
+                       engine's sent+errors+drops+shutdown_skipped equals
+                       passed (P3-7).
   timestamp            the pcapng IDB says 10^-6 s and its timestamps are
                        CLOCK_REALTIME (wall clock). T1-T0 is measured with the
                        same clock: pcapng T0 (realtime) vs the kernel
-                       SO_TIMESTAMPNS receive time; asserts p99/max <= 10 ms
-                       and reports the internal T_send-T0 histogram.
+                       SO_TIMESTAMPNS receive time. Kernel ancillary timestamp
+                       is mandatory: a missing SCM_TIMESTAMPNS fails the test,
+                       userspace fallback is not accepted. Asserts p99/max <=
+                       10 ms and reports the internal T_send-T0 histogram. The
+                       600-frame synthetic run is explicitly NOT a 1G T1-T0
+                       measurement; 1G T1-T0 stays a post-hardware gate.
   missing-engine       suricata veth is absent: that engine path fails with a
                        clear orchestrator message, zeek and the pcapng keep
                        working, exit code 4; the missing interface is not
@@ -95,6 +130,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import Counter
 
 import stage1_e2e as stage1
 import xdp_e2e as base
@@ -154,6 +190,9 @@ class Context:
         self.build_label = args.build_label
         self.slow_sendto = (
             os.path.abspath(args.slow_sendto) if args.slow_sendto else None
+        )
+        self.slow_write = (
+            os.path.abspath(args.slow_write) if args.slow_write else None
         )
         self.raw_flood = (
             os.path.abspath(args.raw_flood) if args.raw_flood else None
@@ -369,6 +408,56 @@ class EngineTopology:
         return run_quiet(["ip", "link", "show", iface]).returncode == 0
 
 
+class MirrorTopology:
+    """A mirror veth pair without IP addresses.
+
+    Multi-port tests create two of these in the host namespace. Deliberately
+    no IPv4/IPv6 addresses are configured (unlike `VethTopology`): two mirror
+    host ends with the same address would trigger ARP into the captured
+    interfaces, and that traffic would break the exact frame accounting.
+    Frames are injected with AF_PACKET, so no IP stack is needed.
+    """
+
+    def __init__(self, context, tag, mtu=21000):
+        self.context = context
+        self.ns = "ns4m{}{}".format(tag, context.suffix)
+        self.host_if = "m4{}{}".format(tag, context.suffix)
+        self.ns_if = "n4{}{}".format(tag, context.suffix)
+        self.mtu = mtu
+        self.created = False
+
+    def _ns(self, *command):
+        return ["ip", "netns", "exec", self.ns] + list(command)
+
+    def create(self):
+        run(["ip", "netns", "add", self.ns])
+        self.created = True
+        run(["ip", "link", "add", self.host_if, "type", "veth",
+             "peer", "name", self.ns_if])
+        run(["ip", "link", "set", self.ns_if, "netns", self.ns])
+        run(["ip", "link", "set", "dev", self.host_if, "address", base.HOST_MAC])
+        run(["ip", "link", "set", "dev", self.host_if, "mtu", str(self.mtu)])
+        run(self._ns("ip", "link", "set", "dev", self.ns_if,
+                     "address", base.NS_MAC))
+        run(self._ns("ip", "link", "set", "dev", self.ns_if, "mtu", str(self.mtu)))
+        run(["sysctl", "-w",
+             "net.ipv6.conf.{}.disable_ipv6=1".format(self.host_if)])
+        run(self._ns("sysctl", "-w", "net.ipv6.conf.all.disable_ipv6=1"))
+        run(self._ns("sysctl", "-w", "net.ipv6.conf.default.disable_ipv6=1"))
+        run(self._ns("sysctl", "-w",
+                     "net.ipv6.conf.{}.disable_ipv6=1".format(self.ns_if)))
+        run(["ip", "link", "set", self.host_if, "up"])
+        run(self._ns("ip", "link", "set", "dev", self.ns_if, "up"))
+        run(self._ns("ip", "link", "set", "lo", "up"))
+
+    def destroy(self):
+        if not self.created:
+            return
+        run_quiet(["ip", "netns", "del", self.ns])
+        run_quiet(["ip", "link", "del", self.host_if])
+        self.created = False
+
+
 class Scenario:
     """Owns the mirror/engine topology, receivers and the capture process."""
 
@@ -397,7 +486,8 @@ class Scenario:
             engine.create()
 
     def start_receiver(self, engine_index, count, tag, timeout=60,
-                       allow_timeout=False, frames_out=True):
+                       allow_timeout=False, frames_out=True,
+                       require_kernel_timestamp=False):
         engine = self.engines[engine_index]
         receiver_json = self.context.art("recv-{}-{}.json".format(tag, engine_index))
         ready = self.context.art("recv-{}-{}.ready".format(tag, engine_index))
@@ -418,6 +508,10 @@ class Scenario:
             arguments.extend(["--frames-out", frames_path])
         if allow_timeout:
             arguments.append("--allow-timeout")
+        if require_kernel_timestamp:
+            # P3-9: a userspace timestamp is not an acceptable substitute for
+            # the kernel SO_TIMESTAMPNS receive time.
+            arguments.append("--require-kernel-timestamp")
         receiver = NetnsProcess(
             self.context,
             engine.ns,
@@ -427,6 +521,7 @@ class Scenario:
         receiver.wait_ready(ready, 30, "receiver {}".format(engine.host_if))
         receiver.receiver_json = receiver_json
         receiver.frames_path = frames_path
+        receiver.ready_path = ready
         self.receivers.append(receiver)
         return receiver
 
@@ -540,6 +635,43 @@ def default_engine_spec():
     return [("engine-zeek", "nsmbit-zeek"), ("engine-suricata", "nsmbit-suricata")]
 
 
+def build_multi_config_text(ports, *, snaplen=9000, queue_depth=None,
+                            filter_mode="all", archive="all"):
+    """`[[capture]]` x N + one shared `[veth]` plan (P2-5)."""
+    lines = [
+        "snaplen = {}".format(snaplen),
+        "duration = 120",
+        'max_file_size = "10GB"',
+        'reserve_size = "0"',
+        'ring_buffer = "64MB"',
+        "stats_interval = 1",
+    ]
+    for iface, output, stats_path in ports:
+        lines.extend([
+            "",
+            "[[capture]]",
+            "iface = {}".format(toml_string(iface)),
+            "output = {}".format(toml_string(output)),
+            "stats = true",
+            "stats_path = {}".format(toml_string(stats_path)),
+        ])
+    lines.extend([
+        "",
+        "[veth]",
+        "filter = {}".format(toml_string(filter_mode)),
+        "archive_filter = {}".format(toml_string(archive)),
+    ])
+    if queue_depth is not None:
+        lines.append("queue_depth = {}".format(queue_depth))
+    return "\n".join(lines) + "\n"
+
+
+def write_multi_config(context, name, ports, **kwargs):
+    path = context.art("{}.toml".format(name))
+    write_text_private(path, build_multi_config_text(ports, **kwargs))
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Log parsing
 # ---------------------------------------------------------------------------
@@ -586,6 +718,67 @@ def capture_stats_lines(log):
         for line in log.splitlines()
         if line.startswith("stats ")
     ]
+
+
+def startup_lines_by_interface(log):
+    result = {}
+    for line in log.splitlines():
+        if line.startswith("backend=") and "interface=" in line:
+            fields = parse_fields(line)
+            if "interface" in fields:
+                result[fields["interface"]] = fields
+    return result
+
+
+def capture_aggregate(log):
+    found = None
+    for line in log.splitlines():
+        if line.startswith("capture_aggregate "):
+            found = parse_fields(line)
+    return found
+
+
+def wait_for_startup_interfaces(capture, interfaces, timeout=30):
+    def ready():
+        if capture.process.poll() is not None:
+            raise Failure(
+                "capture exited with code {} before the startup lines for "
+                "{}:\n{}".format(
+                    capture.process.returncode, interfaces, capture.log()))
+        found = startup_lines_by_interface(capture.log())
+        if all(iface in found for iface in interfaces):
+            return found
+        return None
+
+    return wait_until(ready, timeout, "startup lines for {}".format(interfaces))
+
+
+def wait_for_port_packets(capture, iface, count, timeout=30):
+    def reached():
+        for fields in capture_stats_lines(capture.log()):
+            if fields.get("interface") != iface:
+                continue
+            if int(fields.get("packets", "0")) >= count:
+                return True
+        return False
+
+    wait_until(
+        reached, timeout,
+        "capture to write {} packets on {}".format(count, iface))
+
+
+def wait_for_capture_log(capture, needle, timeout, description):
+    def seen():
+        if needle in capture.log():
+            return True
+        if capture.process.poll() is not None:
+            raise Failure(
+                "{}: capture exited with code {} before {!r}:\n{}".format(
+                    description, capture.process.returncode, needle,
+                    capture.log()))
+        return False
+
+    wait_until(seen, timeout, description)
 
 
 def wait_for_capture_packets(capture, count, timeout=30):
@@ -645,21 +838,45 @@ def assert_engine_conservation(engines, evaluated, label):
                 "queue_dropped",
                 "shutdown_queue_dropped",
                 "engine_failed_skipped",
+                # P3-7: records left in the XDP ring at shutdown are counted
+                # per engine as shutdown_skipped; omitting them would hide one
+                # matched frame per drained record.
+                "shutdown_skipped",
             )
         )
         check(
             total == evaluated,
-            "{}: engine {} accounts for {} frames (sent+errors+drops), "
-            "but {} were passed to the veth path; counters: {}".format(
-                label, name, total, evaluated, fields
-            ),
+            "{}: engine {} accounts for {} frames (sent+errors+drops+"
+            "shutdown_skipped), but {} were passed to the veth path; "
+            "counters: {}".format(label, name, total, evaluated, fields),
         )
+
+
+def assert_global_identity(complete, label=""):
+    """Every evaluated frame is passed or explicitly dropped by category."""
+    check(complete is not None, "{}: no veth_complete line".format(label))
+    evaluated = int(complete.get("evaluated", "-1"))
+    accounted = (
+        int(complete.get("passed", "0"))
+        + int(complete.get("filtered", "0"))
+        + int(complete.get("non_ip_dropped", "0"))
+        + int(complete.get("parse_failure_dropped", "0"))
+    )
+    check(
+        evaluated == accounted,
+        "{}: veth_complete is not conserved: evaluated={} != passed({}) + "
+        "filtered({}) + non_ip_dropped({}) + parse_failure_dropped({}) = {}; "
+        "line: {}".format(
+            label, evaluated, complete.get("passed"),
+            complete.get("filtered"), complete.get("non_ip_dropped"),
+            complete.get("parse_failure_dropped"), accounted, complete),
+    )
 
 
 def assert_veth_counters(complete, *, evaluated, passed, filtered,
                          non_ip, non_ip_dropped, parse_failure=0,
                          parse_failure_dropped=0, no_ports=0,
-                         truncated_headers=0, label=""):
+                         truncated_headers=0, shutdown_skipped=0, label=""):
     check(complete is not None, "{}: no veth_complete line".format(label))
     expected = {
         "evaluated": evaluated,
@@ -671,14 +888,16 @@ def assert_veth_counters(complete, *, evaluated, passed, filtered,
         "parse_failure_dropped": parse_failure_dropped,
         "no_ports": no_ports,
         "truncated_headers": truncated_headers,
+        "shutdown_skipped": shutdown_skipped,
     }
     for key, value in expected.items():
         check(
             complete.get(key) == str(value),
             "{}: veth_complete {} is {!r}, expected {}; line: {}".format(
-                label, key, complete.get(key), value, complete
+                label, key, complete.get(key), value, complete,
             ),
         )
+    assert_global_identity(complete, label)
 
 
 def read_frame_stream(path):
@@ -788,6 +1007,82 @@ def assert_meta_and_stats(output, stats_path, packets, mode, interface,
     return meta
 
 
+def assert_receiver_matches_unordered(receiver, expected_frames, label):
+    """Set comparison for the multi-port scenario (cross-port order is free)."""
+    data = stage1.read_json(receiver.receiver_json)
+    check(
+        data.get("received") == len(expected_frames),
+        "{}: receiver got {!r} frames, expected {}; log: {}".format(
+            label, data.get("received"), len(expected_frames), receiver.log()
+        ),
+    )
+    check(
+        not data.get("timed_out"),
+        "{}: receiver timed out after {} frames; log: {}".format(
+            label, data.get("received"), receiver.log()),
+    )
+    actual = read_frame_stream(receiver.frames_path)
+    check(
+        len(actual) == len(expected_frames),
+        "{}: frame stream has {} frames, expected {}".format(
+            label, len(actual), len(expected_frames)),
+    )
+    expected_counts = Counter(sha256_bytes(frame) for frame in expected_frames)
+    actual_counts = Counter(sha256_bytes(frame) for frame in actual)
+    check(
+        actual_counts == expected_counts,
+        "{}: delivered frame set differs: missing={} duplicated/unexpected={}"
+        .format(
+            label,
+            sum((expected_counts - actual_counts).values()),
+            sum((actual_counts - expected_counts).values()),
+        ),
+    )
+    return actual
+
+
+def assert_pcapng_matches_unordered(path, expected_frames, label=""):
+    info = parse_pcapng(path)
+    check(
+        len(info["packets"]) == len(expected_frames),
+        "{}: pcapng contains {} packets, expected {}".format(
+            label, len(info["packets"]), len(expected_frames)),
+    )
+    expected_counts = Counter(sha256_bytes(frame) for frame in expected_frames)
+    actual_counts = Counter(
+        sha256_bytes(packet["data"]) for packet in info["packets"])
+    check(
+        actual_counts == expected_counts,
+        "{}: pcapng frame set differs: missing={} unexpected={}".format(
+            label,
+            sum((expected_counts - actual_counts).values()),
+            sum((actual_counts - expected_counts).values()),
+        ),
+    )
+    return info
+
+
+def assert_port_meta_and_stats(output, stats_path, packets, mode, iface,
+                               label):
+    meta = stage1.assert_final_meta(
+        stage1.meta_path(output), packets, "signal", mode, iface,
+        expected_drops=None, expected_filter="none",
+        expected_ring_bytes=RING_64, expected_snaplen=9000,
+    )
+    check(meta.get("veth") is not None,
+          "{}: meta has no veth snapshot: {}".format(label, meta))
+    events = stage1.assert_stats_events(
+        stats_path, meta, "signal", packets, require_stats_event=False,
+    )
+    check(events[0].get("interface") == iface,
+          "{}: stats start interface is {!r}, expected {!r}".format(
+              label, events[0].get("interface"), iface))
+    check(events[-1].get("veth") is not None,
+          "{}: stop stats event has no veth snapshot: {}".format(
+              label, events[-1]))
+    return meta, events
+
+
 # ---------------------------------------------------------------------------
 # Frame construction
 # ---------------------------------------------------------------------------
@@ -816,12 +1111,17 @@ def tcp_transport(source_port, destination_port, payload):
 
 
 def ipv4_packet(source, destination, protocol, transport, *, options=b"",
-                fragment_offset=0, more_fragments=False, identification=1):
+                fragment_offset=0, more_fragments=False, identification=1,
+                declared_total_len=None):
     header_len = 20 + len(options)
-    total_len = header_len + len(transport)
+    total_len = (
+        declared_total_len
+        if declared_total_len is not None
+        else header_len + len(transport)
+    )
     header = bytearray(header_len)
     header[0] = 0x40 | (header_len // 4)
-    header[2:4] = struct.pack(">H", total_len)
+    header[2:4] = struct.pack(">H", total_len & 0xFFFF)
     header[4:6] = struct.pack(">H", identification & 0xFFFF)
     flags_fragments = (0x2000 if more_fragments else 0) | (fragment_offset & 0x1FFF)
     header[6:8] = struct.pack(">H", flags_fragments)
@@ -834,10 +1134,16 @@ def ipv4_packet(source, destination, protocol, transport, *, options=b"",
     return bytes(header) + transport
 
 
-def ipv6_packet(source, destination, next_header, payload):
+def ipv6_packet(source, destination, next_header, payload,
+                declared_payload_len=None):
     header = bytearray(40)
     header[0] = 0x60
-    header[4:6] = struct.pack(">H", len(payload))
+    payload_len = (
+        declared_payload_len
+        if declared_payload_len is not None
+        else len(payload)
+    )
+    header[4:6] = struct.pack(">H", payload_len & 0xFFFF)
     header[6] = next_header
     header[7] = 64
     header[8:24] = source
@@ -1536,17 +1842,24 @@ def scenario_no_l3_release(context):
 # ---------------------------------------------------------------------------
 
 
-def jumbo_frame(destination, source, tags, tag):
+def sized_udp_frame(destination, source, tags, total_len, tag):
     overhead = 14 + 4 * len(tags) + 20 + 8
-    payload_len = 9000 - overhead
+    payload_len = total_len - overhead
     payload = MARKER + tag.encode("ascii")
+    check(payload_len > len(payload),
+          "internal: {} is too short for the {} fixture".format(total_len, tag))
     payload += bytes(
         ((index + len(tag)) & 0xFF) for index in range(payload_len - len(payload))
     )
     packet = ipv4_packet(IN_SRC, IN_DST, 17, udp_transport(5555, 42000, payload))
     frame = ethernet_frame(destination, source, 0x0800, packet, tags=tags)
-    check(len(frame) == 9000, "internal: jumbo frame is {} bytes".format(len(frame)))
+    check(len(frame) == total_len,
+          "internal: frame is {} bytes, expected {}".format(len(frame), total_len))
     return frame
+
+
+def jumbo_frame(destination, source, tags, tag):
+    return sized_udp_frame(destination, source, tags, 9000, tag)
 
 
 def scenario_vlan_jumbo(context):
@@ -1676,8 +1989,19 @@ def scenario_timestamp(context):
             frames.append(frame)
             sha_to_sequence[sha256_bytes(frame)] = sequence
         receivers = [
-            scenario.start_receiver(index, frame_count, tag) for index in range(2)
+            scenario.start_receiver(
+                index, frame_count, tag, require_kernel_timestamp=True)
+            for index in range(2)
         ]
+        for receiver in receivers:
+            ready = stage1.read_json(receiver.ready_path)
+            check(
+                ready.get("timestamp_mode") == "kernel-realtime-ns",
+                "{}: receiver {} is not using the kernel SO_TIMESTAMPNS "
+                "timestamp (mode {!r}); a userspace fallback is not accepted "
+                "(P3-9)".format(tag, receiver.receiver_json,
+                                ready.get("timestamp_mode")),
+            )
         output = context.art("{}.pcapng".format(tag))
         stats = context.art("{}.stats.jsonl".format(tag))
         config = write_config(
@@ -1728,9 +2052,21 @@ def scenario_timestamp(context):
 
         receiver_data = stage1.read_json(receivers[0].receiver_json)
         timestamp_mode = receiver_data.get("timestamp_mode")
-        check(timestamp_mode in ("kernel-realtime-ns", "userspace-time-ns"),
-              "{}: unknown receiver timestamp mode {!r}".format(
-                  tag, timestamp_mode))
+        check(
+            timestamp_mode == "kernel-realtime-ns",
+            "{}: T1 source is {!r}, expected kernel-realtime-ns; a userspace "
+            "fallback is not accepted for T1-T0 (P3-9)".format(
+                tag, timestamp_mode),
+        )
+        send_seconds = (
+            send_finished_wall_ns - send_started_wall_ns) / 1_000_000_000.0
+        send_pps = frame_count / max(send_seconds, 1e-9)
+        check(
+            send_pps < 100_000,
+            "{}: the timestamp scenario delivered {:.0f} pps; it must stay a "
+            "small synthetic functional run (<100k pps), not a 1G measurement"
+            .format(tag, send_pps),
+        )
         latencies = []
         first_t0 = None
         for record in receiver_data["frames"]:
@@ -1764,11 +2100,29 @@ def scenario_timestamp(context):
                 "CLOCK_REALTIME); T1 = kernel SO_TIMESTAMPNS receive time on "
                 "the engine veth peer. Both are the same realtime clock; "
                 "pcapng T0 is quantized to 1 us. No realtime-minus-monotonic "
-                "subtraction is performed."
+                "subtraction is performed. The kernel SCM_TIMESTAMPNS "
+                "ancillary value is mandatory; a missing value fails the run "
+                "instead of falling back to userspace time (P3-9)."
             ),
             "receiver_timestamp_mode": timestamp_mode,
+            "timestamp_source": "kernel-SO_TIMESTAMPNS",
             "frames": len(latencies),
             "count": len(latencies),
+            "send_seconds": send_seconds,
+            "send_pps": send_pps,
+            "measurement_scope": "synthetic-veth-functional",
+            "is_1g_scenario": False,
+            "is_1g_t1_t0_verified": False,
+            "one_gbps_t1_t0": (
+                "NOT verified: 1G T1-T0 remains a post-hardware gate (real NIC "
+                "and 1G line rate); this 600-frame synthetic veth run is not "
+                "that measurement."
+            ),
+            "note": (
+                "P3-10: this is a functional CI latency check on a synthetic "
+                "veth at roughly 200 pps. Do not report these p50/p99/max "
+                "numbers as a verified 1G T1-T0 result."
+            ),
             "p50_ns": nearest_rank(ordered, 50),
             "p99_ns": nearest_rank(ordered, 99),
             "max_ns": max(ordered),
@@ -1777,6 +2131,12 @@ def scenario_timestamp(context):
             "first_t0_wall_ns": first_t0,
             "send_window_wall_ns": [send_started_wall_ns, send_finished_wall_ns],
         }
+        check(
+            report["is_1g_t1_t0_verified"] is False
+            and report["is_1g_scenario"] is False,
+            "{}: the synthetic timestamp report must not claim a 1G T1-T0 "
+            "verification (P3-10): {}".format(tag, report),
+        )
         check(
             report["p99_ns"] <= 10_000_000,
             "{}: T1-T0 p99 is {} ns (> 10 ms); report: {}".format(
@@ -2061,6 +2421,12 @@ def scenario_engine_removal(context):
         check(int(engines["engine-zeek"]["sent"]) == len(frames),
               "{}: zeek sent {} of {}".format(
                   tag, engines["engine-zeek"]["sent"], len(frames)))
+        # P2-6 negative half: only ENODEV/ENXIO may permanently disable a
+        # path, and the frame that observed the removal is itself a send
+        # error (never silently lost).
+        check(int(engines["engine-suricata"]["send_errors"]) >= 1,
+              "{}: the frame that observed the removal was not counted in "
+              "send_errors: {}".format(tag, engines["engine-suricata"]))
         assert_engine_conservation(engines, len(frames), tag)
         assert_receiver_matches(zeek, frames, tag)
         assert_pcapng_frames(output, frames, label=tag)
@@ -2295,6 +2661,937 @@ def scenario_backpressure(context):
 
 
 # ---------------------------------------------------------------------------
+# Scenario: multi-port [[capture]] + shared [veth] (P2-5)
+# ---------------------------------------------------------------------------
+
+
+def _multi_port_frames(prefix, count):
+    destination = mac_bytes(base.HOST_MAC)
+    source = mac_bytes(base.NS_MAC)
+    return [
+        udp_ipv4_frame(
+            destination, source, IN_SRC, IN_DST, 41000, 42000,
+            payload_for(prefix, sequence, 48))
+        for sequence in range(count)
+    ]
+
+
+def _run_multi_port_copy(context):
+    scenario_tag = "s4mp"
+    tag = "s4mp-copy"
+    scenario = Scenario(context, scenario_tag)
+    mirror_b = MirrorTopology(context, "mpb")
+    try:
+        scenario.create_all()
+        mirror_b.create()
+        stage1.disable_vlan_offload(context, mirror_b)
+        frames_a = _multi_port_frames("MPA", 30)
+        frames_b = _multi_port_frames("MPB", 30)
+        expected = frames_a + frames_b
+        receivers = [
+            scenario.start_receiver(index, len(expected), tag)
+            for index in range(2)
+        ]
+        output_a = context.art("{}-a.pcapng".format(tag))
+        output_b = context.art("{}-b.pcapng".format(tag))
+        stats_a = context.art("{}-a.stats.jsonl".format(tag))
+        stats_b = context.art("{}-b.stats.jsonl".format(tag))
+        config = write_multi_config(
+            context, tag,
+            [
+                (scenario.mirror.host_if, output_a, stats_a),
+                (mirror_b.host_if, output_b, stats_b),
+            ],
+            queue_depth=4096,
+        )
+        scenario.start_capture(config, tag)
+        startup = wait_for_startup_interfaces(
+            scenario.capture,
+            [scenario.mirror.host_if, mirror_b.host_if], 30)
+        scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+        send_frames_from_mirror(
+            context, scenario.mirror, frames_a, tag, 0.002)
+        send_frames_from_mirror(context, mirror_b, frames_b, tag, 0.002)
+        for receiver in receivers:
+            code = receiver.wait(90)
+            check(code == 0,
+                  "{}: receiver failed:\n{}".format(tag, receiver.log()))
+        wait_for_port_packets(
+            scenario.capture, scenario.mirror.host_if, len(frames_a), 30)
+        wait_for_port_packets(
+            scenario.capture, mirror_b.host_if, len(frames_b), 30)
+        wait_for_veth_evaluated(scenario.capture, len(expected), 30)
+        wait_for_veth_sent(scenario.capture, len(expected) * 2, 30)
+        code, log = finish_capture(scenario.capture, tag, 60)
+        check(code == 0, "{}: capture exited {}:\n{}".format(tag, code, log))
+        complete = veth_complete(log)
+        assert_veth_counters(
+            complete, evaluated=len(expected), passed=len(expected),
+            filtered=0, non_ip=0, non_ip_dropped=0, label=tag,
+        )
+        check(complete.get("engines") == "2",
+              "{}: veth_complete engines is {!r}".format(
+                  tag, complete.get("engines")))
+        check(complete.get("failed") == "false",
+              "{}: veth_complete failed is {!r}".format(
+                  tag, complete.get("failed")))
+        engines = veth_engine_lines(log)
+        for name in ("engine-zeek", "engine-suricata"):
+            check(engines[name].get("state") == "ok",
+                  "{}: engine {} is not ok: {}".format(
+                      tag, name, engines[name]))
+            check(int(engines[name]["sent"]) == len(expected),
+                  "{}: engine {} sent {} of {} shared-port frames".format(
+                      tag, name, engines[name]["sent"], len(expected)))
+        assert_engine_conservation(engines, len(expected), tag)
+        for receiver in receivers:
+            assert_receiver_matches_unordered(receiver, expected, tag)
+        info_a = assert_pcapng_matches_unordered(
+            output_a, frames_a, tag + "-port-a")
+        info_b = assert_pcapng_matches_unordered(
+            output_b, frames_b, tag + "-port-b")
+        meta_a, _events_a = assert_port_meta_and_stats(
+            output_a, stats_a, len(frames_a),
+            startup[scenario.mirror.host_if]["mode"],
+            scenario.mirror.host_if, tag + "-port-a")
+        meta_b, _events_b = assert_port_meta_and_stats(
+            output_b, stats_b, len(frames_b),
+            startup[mirror_b.host_if]["mode"], mirror_b.host_if,
+            tag + "-port-b")
+        check(meta_a["session_id"] != meta_b["session_id"],
+              "{}: both ports share one session id; meta is not per-port"
+              .format(tag))
+        # meta/stats embed a process-wide veth snapshot (documented as a
+        # snapshot; veth_complete is authoritative, issue #16). Each port's
+        # snapshot must at least include its own frames and never exceed the
+        # total.
+        for meta, label, own in (
+            (meta_a, "port-a", len(frames_a)),
+            (meta_b, "port-b", len(frames_b)),
+        ):
+            snapshot = meta["veth"]
+            check(len(snapshot.get("engines", [])) == 2,
+                  "{}: {} veth snapshot does not list two engines: {}".format(
+                      tag, label, snapshot))
+            evaluated = int(snapshot["counters"]["evaluated"])
+            check(
+                own <= evaluated <= len(expected),
+                "{}: {} veth snapshot evaluated={} is outside [{}, {}]"
+                .format(tag, label, evaluated, own, len(expected)),
+            )
+        aggregate = capture_aggregate(log)
+        check(aggregate is not None,
+              "{}: no capture_aggregate line:\n{}".format(tag, log))
+        for key, value in (("ports", "2"), ("started", "2"),
+                           ("failed", "0"), ("exit_code", "0")):
+            check(aggregate.get(key) == value,
+                  "{}: capture_aggregate {} is {!r}, expected {}".format(
+                      tag, key, aggregate.get(key), value))
+        return {
+            "ports": 2,
+            "frames_per_port": [len(frames_a), len(frames_b)],
+            "engines_sent": {
+                name: int(engines[name]["sent"]) for name in engines
+            },
+            "pcapng_packets": [len(info_a["packets"]), len(info_b["packets"])],
+            "per_port_session_ids_distinct": True,
+            "veth_complete_conserved": True,
+        }
+    finally:
+        scenario.close()
+        mirror_b.destroy()
+
+
+def _run_multi_port_missing(context):
+    scenario_tag = "s4mf"
+    tag = "s4mp-missing"
+    scenario = Scenario(context, scenario_tag)
+    try:
+        scenario.create_all()
+        frames = _multi_port_frames("MPX", 20)
+        receivers = [
+            scenario.start_receiver(index, len(frames), tag)
+            for index in range(2)
+        ]
+        output_a = context.art("{}-a.pcapng".format(tag))
+        output_b = context.art("{}-b.pcapng".format(tag))
+        stats_a = context.art("{}-a.stats.jsonl".format(tag))
+        stats_b = context.art("{}-b.stats.jsonl".format(tag))
+        missing_iface = "mpmiss{}".format(context.suffix)
+        check(run_quiet(["ip", "link", "show", missing_iface]).returncode != 0,
+              "{}: test interface {} already exists".format(tag, missing_iface))
+        config = write_multi_config(
+            context, tag,
+            [
+                (scenario.mirror.host_if, output_a, stats_a),
+                (missing_iface, output_b, stats_b),
+            ],
+            queue_depth=4096,
+        )
+        scenario.start_capture(config, tag)
+        startup = wait_for_startup_interfaces(
+            scenario.capture, [scenario.mirror.host_if], 30)
+        scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+        send_frames_from_mirror(context, scenario.mirror, frames, tag, 0.002)
+        for receiver in receivers:
+            code = receiver.wait(90)
+            check(code == 0,
+                  "{}: receiver failed:\n{}".format(tag, receiver.log()))
+        wait_for_port_packets(
+            scenario.capture, scenario.mirror.host_if, len(frames), 30)
+        wait_for_veth_evaluated(scenario.capture, len(frames), 30)
+        wait_for_veth_sent(scenario.capture, len(frames) * 2, 30)
+        code, log = finish_capture(scenario.capture, tag, 60)
+        check(code == 4,
+              "{}: capture exited {}, expected 4:\n{}".format(tag, code, log))
+        check(
+            "capture port {} ({})".format(missing_iface, output_b) in log
+            and "does not exist" in log,
+            "{}: the missing port is not reported explicitly:\n{}".format(
+                tag, log))
+        complete = veth_complete(log)
+        assert_veth_counters(
+            complete, evaluated=len(frames), passed=len(frames), filtered=0,
+            non_ip=0, non_ip_dropped=0, label=tag,
+        )
+        check(complete.get("failed") == "false",
+              "{}: the remaining port's veth delivery failed: {}".format(
+                  tag, complete.get("failed")))
+        engines = veth_engine_lines(log)
+        for name in ("engine-zeek", "engine-suricata"):
+            check(engines[name].get("state") == "ok",
+                  "{}: engine {} is not ok: {}".format(
+                      tag, name, engines[name]))
+            check(int(engines[name]["sent"]) == len(frames),
+                  "{}: engine {} sent {} of {} frames from the surviving "
+                  "port".format(tag, name, engines[name]["sent"], len(frames)))
+        assert_engine_conservation(engines, len(frames), tag)
+        for receiver in receivers:
+            assert_receiver_matches(receiver, frames, tag)
+        assert_pcapng_frames(output_a, frames, label=tag + "-port-a")
+        for label, path in (
+            ("surviving port meta", stage1.meta_path(output_a)),
+            ("surviving port stats", stats_a),
+        ):
+            check(os.path.exists(path),
+                  "{}: {} was not produced: {}".format(tag, label, path))
+        assert_port_meta_and_stats(
+            output_a, stats_a, len(frames),
+            startup[scenario.mirror.host_if]["mode"],
+            scenario.mirror.host_if, tag + "-port-a")
+        for label, path in (
+            ("failed port pcapng", output_b),
+            ("failed port meta", stage1.meta_path(output_b)),
+            ("failed port stats", stats_b),
+        ):
+            check(not os.path.exists(path),
+                  "{}: {} was created for the missing port: {}".format(
+                      tag, label, path))
+        aggregate = capture_aggregate(log)
+        check(aggregate is not None,
+              "{}: no capture_aggregate line:\n{}".format(tag, log))
+        for key, value in (("ports", "2"), ("started", "1"),
+                           ("failed", "1"), ("exit_code", "4")):
+            check(aggregate.get(key) == value,
+                  "{}: capture_aggregate {} is {!r}, expected {}".format(
+                      tag, key, aggregate.get(key), value))
+        return {
+            "ports": 2,
+            "started": 1,
+            "failed_port": missing_iface,
+            "exit_code": 4,
+            "surviving_port_frames": len(frames),
+            "engines_sent": {
+                name: int(engines[name]["sent"]) for name in engines
+            },
+            "failed_port_artifacts": 0,
+        }
+    finally:
+        scenario.close()
+
+
+def scenario_multi_port(context):
+    copy = _run_multi_port_copy(context)
+    missing = _run_multi_port_missing(context)
+    return {"two_port_copy": copy, "missing_port_isolation": missing}
+
+
+# ---------------------------------------------------------------------------
+# Scenario: P2-2 declared-length and Ethernet-padding boundary
+# ---------------------------------------------------------------------------
+
+
+def scenario_parse_failure_boundary(context):
+    scenario = Scenario(context, "s4pf")
+    base_tag = "s4pf-parse"
+    try:
+        scenario.create_all()
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
+        good = udp_ipv4_frame(
+            destination, source, IN_SRC, IN_DST, 5555, 40000,
+            payload_for("PFOK", 0))
+        # IPv4 total length claims 100 bytes more than the frame carries.
+        declared_long = udp_ipv4_frame(
+            destination, source, IN_SRC, IN_DST, 5555, 40001,
+            payload_for("PFLONG", 1),
+            declared_total_len=20 + 8 + 32 + 100)
+        # IPv4 total length shorter than the fixed header itself.
+        short_header = udp_ipv4_frame(
+            destination, source, IN_SRC, IN_DST, 5555, 40002,
+            payload_for("PFSHORT", 2), declared_total_len=10)
+        # A physically short IPv4 header (16 bytes present) followed by
+        # Ethernet padding: the declared total length cannot fit the actual
+        # IP bytes, so the frame is a parse_failure (padding must not make it
+        # look complete).
+        truncated_ip = ipv4_packet(
+            IN_SRC, IN_DST, 17,
+            udp_transport(5555, 40004, payload_for("PFTR", 4)))[:16]
+        physically_short = (
+            destination + source + struct.pack(">H", 0x0800)
+            + truncated_ip + b"\x00" * 30)
+        check(len(physically_short) == 60,
+              "internal: short-IP fixture is {} bytes".format(
+                  len(physically_short)))
+        # IPv6 payload length claims 200 bytes but only 8 are present.
+        v6_long = ethernet_frame(
+            destination, source, 0x86DD,
+            ipv6_packet(
+                IN6_SRC, IN6_DST, 17,
+                udp_transport(5555, 40003, payload_for("PF6", 3)),
+                declared_payload_len=200))
+        # total_len=20 stops at the IPv4 header. The UDP header with ports
+        # 9999/9999 lies entirely in the Ethernet padding after it: a parser
+        # that reads past the declared length would filter this frame out as
+        # "port 9999 not monitored". The correct result is no_ports + delivery.
+        padding_frame = ethernet_frame(
+            destination, source, 0x0800,
+            ipv4_packet(
+                IN_SRC, IN_DST, 17, udp_transport(9999, 9999, b""),
+                declared_total_len=20))
+        check(len(padding_frame) == 60,
+              "internal: padding fixture is {} bytes, expected 60".format(
+                  len(padding_frame)))
+        frames = [
+            declared_long, short_header, physically_short, v6_long,
+            padding_frame, good,
+        ]
+        default_passed = [padding_frame, good]
+        results = {}
+        runs = [
+            ("drop", None, default_passed, 4, 4),
+            ("pass", "pass", frames, 4, 0),
+        ]
+        for label, policy, expected_passed, parse_failures, dropped in runs:
+            tag = "{}-{}".format(base_tag, label)
+            receivers = [
+                scenario.start_receiver(index, len(expected_passed), tag)
+                for index in range(2)
+            ]
+            output = context.art("{}.pcapng".format(tag))
+            stats = context.art("{}.stats.jsonl".format(tag))
+            config = write_config(
+                context, tag, output, stats,
+                interface=scenario.mirror.host_if, filter_mode="symmetric",
+                archive="all", parse_failure=policy,
+                symmetric={"nets": SYM_NETS, "ports": SYM_PORTS,
+                           "protos": SYM_PROTOS},
+            )
+            scenario.start_capture(config, tag)
+            scenario.capture.wait_startup(30)
+            scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+            send_frames_from_mirror(context, scenario.mirror, frames, tag, 0.02)
+            for receiver in receivers:
+                code = receiver.wait(60)
+                check(code == 0,
+                      "{}: receiver failed:\n{}".format(tag, receiver.log()))
+            wait_for_capture_packets(scenario.capture, len(frames), 30)
+            wait_for_veth_evaluated(scenario.capture, len(frames), 30)
+            wait_for_veth_sent(
+                scenario.capture, len(expected_passed) * 2, 30)
+            code, log = finish_capture(scenario.capture, tag, 60)
+            check(code == 0, "{}: capture exited {}:\n{}".format(tag, code, log))
+            complete = veth_complete(log)
+            assert_veth_counters(
+                complete, evaluated=len(frames),
+                passed=len(expected_passed), filtered=0, non_ip=0,
+                non_ip_dropped=0, parse_failure=parse_failures,
+                parse_failure_dropped=dropped, no_ports=1, label=tag,
+            )
+            engines = veth_engine_lines(log)
+            for name in ("engine-zeek", "engine-suricata"):
+                check(int(engines[name]["sent"]) == len(expected_passed),
+                      "{}: engine {} sent {}, expected {}".format(
+                          tag, name, engines[name]["sent"],
+                          len(expected_passed)))
+            assert_engine_conservation(engines, len(expected_passed), tag)
+            for receiver in receivers:
+                assert_receiver_matches(receiver, expected_passed, tag)
+            assert_pcapng_frames(output, frames, label=tag)
+            assert_meta_and_stats(
+                output, stats, len(frames),
+                "native" if "mode=native" in log else "generic",
+                scenario.mirror.host_if,
+            )
+            if dropped:
+                check(
+                    "malformed L2/VLAN/IP headers were not sent" in log,
+                    "{}: the default-drop run does not warn about the "
+                    "malformed frames:\n{}".format(tag, log))
+            else:
+                check(
+                    "malformed L2/VLAN/IP headers were not sent" not in log,
+                    "{}: parse_failure=pass still warns that frames were not "
+                    "sent:\n{}".format(tag, log))
+            results[label] = {
+                "evaluated": len(frames),
+                "passed": len(expected_passed),
+                "parse_failure": parse_failures,
+                "parse_failure_dropped": dropped,
+                "no_ports": 1,
+                "engines_sent": {
+                    name: int(engines[name]["sent"]) for name in engines
+                },
+            }
+        return {
+            "declared_longer": "parse_failure",
+            "declared_shorter_than_header": "parse_failure",
+            "physically_short_ip": "parse_failure",
+            "ipv6_payload_longer": "parse_failure",
+            "ethernet_padding": "no_ports (padding is never read as a port)",
+            "runs": results,
+        }
+    finally:
+        scenario.close()
+
+
+# ---------------------------------------------------------------------------
+# Scenario: MTU boundary snaplen-14 (P2-1)
+# ---------------------------------------------------------------------------
+
+
+def _run_mtu_case(context, tag, scenario_tag, engine_mtus, snaplen, frame,
+                  failed_engine, expected_fragments):
+    scenario = Scenario(context, scenario_tag)
+    try:
+        scenario.create_all(engine_mtus=engine_mtus)
+        live = [index for index in range(2) if index != failed_engine]
+        receivers = [
+            scenario.start_receiver(index, 1, tag) for index in live
+        ]
+        output = context.art("{}.pcapng".format(tag))
+        stats = context.art("{}.stats.jsonl".format(tag))
+        config = write_config(
+            context, tag, output, stats,
+            interface=scenario.mirror.host_if, filter_mode="all",
+            archive="all", snaplen=snaplen,
+        )
+        scenario.start_capture(config, tag)
+        scenario.capture.wait_startup(30)
+        scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+        send_frames_from_mirror(context, scenario.mirror, [frame], tag, 0.0)
+        for receiver in receivers:
+            code = receiver.wait(60)
+            check(code == 0,
+                  "{}: receiver failed:\n{}".format(tag, receiver.log()))
+        wait_for_capture_packets(scenario.capture, 1, 30)
+        wait_for_veth_evaluated(scenario.capture, 1, 30)
+        wait_for_veth_sent(scenario.capture, len(live), 30)
+        expected_exit = 4 if failed_engine is not None else 0
+        code, log = finish_capture(scenario.capture, tag, 60)
+        check(code == expected_exit,
+              "{}: capture exited {}, expected {}:\n{}".format(
+                  tag, code, expected_exit, log))
+        starts = veth_starts(log)
+        engines = veth_engine_lines(log)
+        names = ("engine-zeek", "engine-suricata")
+        for index, name in enumerate(names):
+            if index == failed_engine:
+                # A refused path prints mtu=unknown; the real MTU is named in
+                # the error line below.
+                check(starts[name].get("status") == "failed",
+                      "{}: {} with MTU {} was not refused: {}".format(
+                          tag, name, engine_mtus[index], starts[name]))
+                check(int(engines[name]["engine_failed_skipped"]) == 1,
+                      "{}: {} engine_failed_skipped is {}".format(
+                          tag, name, engines[name].get("engine_failed_skipped")))
+                check(int(engines[name]["sent"]) == 0,
+                      "{}: {} sent despite a refused path".format(tag, name))
+            else:
+                check(starts[name].get("mtu") == str(engine_mtus[index]),
+                      "{}: {} reports mtu {!r}, expected {}".format(
+                          tag, name, starts[name].get("mtu"),
+                          engine_mtus[index]))
+                check(starts[name].get("status") == "ok",
+                      "{}: {} with MTU {} did not start: {}".format(
+                          tag, name, engine_mtus[index], starts[name]))
+                check(int(engines[name]["sent"]) == 1,
+                      "{}: {} sent {}, expected 1".format(
+                          tag, name, engines[name].get("sent")))
+                check(int(engines[name]["mtu_errors"]) == 0,
+                      "{}: {} has mtu_errors={}".format(
+                          tag, name, engines[name].get("mtu_errors")))
+        assert_engine_conservation(engines, 1, tag)
+        for receiver in receivers:
+            assert_receiver_matches(receiver, [frame], tag)
+        assert_veth_counters(
+            complete=veth_complete(log), evaluated=1, passed=1, filtered=0,
+            non_ip=0, non_ip_dropped=0, label=tag)
+        assert_pcapng_frames(output, [frame], snaplen=snaplen, label=tag)
+        assert_meta_and_stats(
+            output, stats, 1,
+            "native" if "mode=native" in log else "generic",
+            scenario.mirror.host_if, snaplen=snaplen,
+        )
+        if failed_engine is not None:
+            for fragment in expected_fragments:
+                check(fragment in log,
+                      "{}: MTU refusal does not contain {!r}:\n{}".format(
+                          tag, fragment, log))
+        else:
+            check("cannot carry snaplen" not in log,
+                  "{}: an accepted MTU boundary still warns about the MTU:\n{}"
+                  .format(tag, log))
+        return {
+            "engine_mtus": engine_mtus,
+            "snaplen": snaplen,
+            "failed_engine": failed_engine,
+            "exit_code": expected_exit,
+        }
+    finally:
+        scenario.close()
+
+
+def scenario_mtu_boundary(context):
+    destination = mac_bytes(base.HOST_MAC)
+    source = mac_bytes(base.NS_MAC)
+    jumbo = sized_udp_frame(destination, source, (), 9000, "MTUB")
+    small = sized_udp_frame(destination, source, (), 1500, "MTUS")
+    accepted = _run_mtu_case(
+        context, "s4mb-accept", "s4ma", [8986, 9000], 9000, jumbo, None, [])
+    rejected = _run_mtu_case(
+        context, "s4mb-reject", "s4mr", [8985, 9000], 9000, jumbo, 0,
+        ["MTU 8985 cannot carry snaplen 9000", "needs at least 8986",
+         "mtu 9000"])
+    rejected_small = _run_mtu_case(
+        context, "s4mb-small", "s4ms", [1485, 1486], 1500, small, 0,
+        ["MTU 1485 cannot carry snaplen 1500", "needs at least 1486",
+         "mtu 1486"])
+    return {
+        "mtu_8986_and_9000_accept": accepted,
+        "mtu_8985_reject": rejected,
+        "mtu_1485_reject_snaplen_1500": rejected_small,
+        "required_mtu_formula": "snaplen - 14",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Scenario: fatal send classification (P2-3)
+# ---------------------------------------------------------------------------
+
+
+def scenario_fatal_classification(context):
+    check(context.slow_sendto is not None,
+          "fatal-classification needs --slow-sendto (test-only LD_PRELOAD)")
+    scenario = Scenario(context, "s4fc")
+    tag = "s4fc-fatal"
+    try:
+        scenario.create_all()
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
+        before = [
+            udp_ipv4_frame(
+                destination, source, IN_SRC, IN_DST, 41000, 42000,
+                payload_for("FCA", sequence, 48))
+            for sequence in range(200)
+        ]
+        after = [
+            udp_ipv4_frame(
+                destination, source, IN_SRC, IN_DST, 41000, 42000,
+                payload_for("FCB", sequence, 48))
+            for sequence in range(40)
+        ]
+        output = context.art("{}.pcapng".format(tag))
+        stats = context.art("{}.stats.jsonl".format(tag))
+        config = write_config(
+            context, tag, output, stats,
+            interface=scenario.mirror.host_if, filter_mode="all", archive="all",
+            queue_depth=16,
+        )
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = context.slow_sendto
+        # 200 ms per AF_PACKET sendto: the capture loop finishes ingesting the
+        # first batch while the senders are still draining the 16-slot queue,
+        # so at removal time accepted-but-unsent frames are guaranteed and
+        # must be accounted explicitly. Sending speed is irrelevant to the
+        # counters under test.
+        env["NSMBIT_SLOW_SENDTO_US"] = "200000"
+        scenario.start_capture(config, tag, env=env)
+        scenario.capture.wait_startup(30)
+        scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+        send_frames_from_mirror(context, scenario.mirror, before, tag, 0.0)
+        # All first-batch records are written (and therefore ingested) before
+        # the interface is removed: every post-removal new frame below is
+        # unambiguously "after failed".
+        wait_for_capture_packets(scenario.capture, len(before), 30)
+        run(["ip", "link", "del", "nsmbit-suricata"])
+        wait_for_capture_log(
+            scenario.capture, "disabling this engine path", 30,
+            "suricata to observe the removed veth")
+        send_frames_from_mirror(context, scenario.mirror, after, tag, 0.0)
+        wait_for_capture_packets(
+            scenario.capture, len(before) + len(after), 60)
+        wait_for_veth_evaluated(
+            scenario.capture, len(before) + len(after), 60)
+        code, log = finish_capture(scenario.capture, tag, 120)
+        check(code == 4,
+              "{}: capture exited {}, expected 4:\n{}".format(tag, code, log))
+        complete = veth_complete(log)
+        evaluated = len(before) + len(after)
+        assert_veth_counters(
+            complete, evaluated=evaluated, passed=evaluated, filtered=0,
+            non_ip=0, non_ip_dropped=0, label=tag)
+        check(complete.get("failed") == "true",
+              "{}: veth_complete failed is {!r}".format(
+                  tag, complete.get("failed")))
+        engines = veth_engine_lines(log)
+        zeek = engines["engine-zeek"]
+        suricata = engines["engine-suricata"]
+        check(zeek.get("state") == "ok",
+              "{}: zeek state is {}".format(tag, zeek))
+        check(suricata.get("state") == "failed",
+              "{}: suricata state is {}".format(tag, suricata))
+        error = (suricata.get("error") or "") + log
+        check("removed" in error or "send failed" in error or "ENODEV" in error,
+              "{}: removal error is not explicit:\n{}".format(tag, error))
+        # P2-3 exact categories.
+        check(int(suricata["send_errors"]) >= 1,
+              "{}: the frame that observed the removal is not in "
+              "send_errors: {}".format(tag, suricata))
+        check(int(suricata["engine_failed_skipped"]) == len(after),
+              "{}: suricata engine_failed_skipped is {}, expected {} frames "
+              "enqueued after the failure was visible".format(
+                  tag, suricata.get("engine_failed_skipped"), len(after)))
+        check(int(suricata["shutdown_queue_dropped"]) >= 1,
+              "{}: already-queued frames were not counted in "
+              "shutdown_queue_dropped: {}".format(tag, suricata))
+        assert_engine_conservation(engines, evaluated, tag)
+        assert_meta_and_stats(
+            output, stats, evaluated,
+            "native" if "mode=native" in log else "generic",
+            scenario.mirror.host_if,
+        )
+        return {
+            "frames": evaluated,
+            "send_errors": int(suricata["send_errors"]),
+            "engine_failed_skipped": int(suricata["engine_failed_skipped"]),
+            "shutdown_queue_dropped": int(
+                suricata["shutdown_queue_dropped"]),
+            "queue_dropped": int(suricata["queue_dropped"]),
+            "sent_suricata": int(suricata["sent"]),
+            "sent_zeek": int(zeek["sent"]),
+            "conserved": True,
+        }
+    finally:
+        scenario.close()
+
+
+# ---------------------------------------------------------------------------
+# Scenario: ENETDOWN is transient, ENODEV/ENXIO is fatal (P2-6)
+# ---------------------------------------------------------------------------
+
+
+def scenario_enetdown_recovery(context):
+    scenario = Scenario(context, "s4ed")
+    tag = "s4ed-enetdown"
+    try:
+        scenario.create_all()
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
+        first = [
+            udp_ipv4_frame(
+                destination, source, IN_SRC, IN_DST, 41000, 42000,
+                payload_for("EDA", sequence, 48))
+            for sequence in range(10)
+        ]
+        probe = udp_ipv4_frame(
+            destination, source, IN_SRC, IN_DST, 41000, 42000,
+            payload_for("EDP", 99, 48))
+        last = [
+            udp_ipv4_frame(
+                destination, source, IN_SRC, IN_DST, 41000, 42000,
+                payload_for("EDB", sequence, 48))
+            for sequence in range(10)
+        ]
+        zeek_expected = first + [probe] + last
+        suricata_expected = first + last
+        receivers = [
+            scenario.start_receiver(0, len(zeek_expected), tag),
+            scenario.start_receiver(1, len(suricata_expected), tag),
+        ]
+        output = context.art("{}.pcapng".format(tag))
+        stats = context.art("{}.stats.jsonl".format(tag))
+        config = write_config(
+            context, tag, output, stats,
+            interface=scenario.mirror.host_if, filter_mode="all", archive="all",
+        )
+        scenario.start_capture(config, tag)
+        scenario.capture.wait_startup(30)
+        scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+        send_frames_from_mirror(context, scenario.mirror, first, tag, 0.0)
+        wait_for_capture_packets(scenario.capture, len(first), 30)
+        # `veth_stats sent` is the sum over both engines; reaching 2*len(first)
+        # means the whole first batch really left both sender threads, so the
+        # next frame is the only one in flight when the link goes down.
+        wait_for_veth_sent(scenario.capture, len(first) * 2, 30)
+        run(["ip", "link", "set", "dev", "nsmbit-suricata", "down"])
+        send_frames_from_mirror(context, scenario.mirror, [probe], tag, 0.0)
+        wait_for_capture_log(
+            scenario.capture, "ENETDOWN", 30,
+            "suricata to report the transient link-down")
+        wait_for_capture_packets(scenario.capture, len(first) + 1, 30)
+        run(["ip", "link", "set", "dev", "nsmbit-suricata", "up"])
+
+        def carrier_up():
+            output_text = run(
+                ["ip", "-o", "link", "show", "dev", "nsmbit-suricata"]).stdout
+            # Administrative UP alone is not enough: require LOWER_UP so the
+            # next batch cannot be sent into a carrier-down veth and silently
+            # counted as sent without reaching the peer.
+            return "UP" in output_text and "LOWER_UP" in output_text
+
+        wait_until(carrier_up, 15, "suricata veth to come back up")
+        send_frames_from_mirror(context, scenario.mirror, last, tag, 0.0)
+        for receiver in receivers:
+            code = receiver.wait(60)
+            check(code == 0,
+                  "{}: receiver failed:\n{}".format(tag, receiver.log()))
+        total = len(zeek_expected)
+        wait_for_capture_packets(scenario.capture, total, 30)
+        wait_for_veth_evaluated(scenario.capture, total, 30)
+        wait_for_veth_sent(
+            scenario.capture, len(zeek_expected) + len(suricata_expected), 30)
+        code, log = finish_capture(scenario.capture, tag, 60)
+        check(code == 0, "{}: capture exited {}:\n{}".format(tag, code, log))
+        check("stays enabled until the interface recovers" in log,
+              "{}: the ENETDOWN warning does not say the path stays "
+              "enabled:\n{}".format(tag, log))
+        complete = veth_complete(log)
+        assert_veth_counters(
+            complete, evaluated=total, passed=total, filtered=0, non_ip=0,
+            non_ip_dropped=0, label=tag)
+        check(complete.get("failed") == "false",
+              "{}: a transient ENETDOWN permanently failed the process: {}"
+              .format(tag, complete.get("failed")))
+        engines = veth_engine_lines(log)
+        zeek = engines["engine-zeek"]
+        suricata = engines["engine-suricata"]
+        check(zeek.get("state") == "ok" and suricata.get("state") == "ok",
+              "{}: an engine is not ok after recovery: zeek={} suricata={}"
+              .format(tag, zeek, suricata))
+        check(suricata.get("error") is None,
+              "{}: suricata recorded a permanent error: {}".format(
+                  tag, suricata.get("error")))
+        check("disabling this engine path" not in log,
+              "{}: a transient ENETDOWN permanently disabled the suricata "
+              "path:\n{}".format(tag, log))
+        check(int(suricata["send_errors"]) == 1,
+              "{}: suricata send_errors is {}, expected exactly the one probe "
+              "frame sent while the veth was down".format(
+                  tag, suricata.get("send_errors")))
+        check(int(suricata["sent"]) == len(suricata_expected),
+              "{}: suricata sent {} after recovery, expected {}".format(
+                  tag, suricata.get("sent"), len(suricata_expected)))
+        for key in ("engine_failed_skipped", "shutdown_queue_dropped",
+                    "queue_dropped", "mtu_errors", "shutdown_skipped"):
+            check(int(suricata[key]) == 0,
+                  "{}: suricata {} is {}, expected 0".format(
+                      tag, key, suricata.get(key)))
+        assert_engine_conservation(engines, total, tag)
+        assert_receiver_matches(receivers[0], zeek_expected, tag + "-zeek")
+        assert_receiver_matches(
+            receivers[1], suricata_expected, tag + "-suricata")
+        assert_pcapng_frames(output, zeek_expected, label=tag)
+        assert_meta_and_stats(
+            output, stats, total,
+            "native" if "mode=native" in log else "generic",
+            scenario.mirror.host_if,
+        )
+        return {
+            "sent_while_down_probe": 1,
+            "send_errors": 1,
+            "path_state": "ok after recovery",
+            "zeek_received": len(zeek_expected),
+            "suricata_received": len(suricata_expected),
+            "frames_total": total,
+        }
+    finally:
+        scenario.close()
+
+
+# ---------------------------------------------------------------------------
+# Scenario: shutdown backlog and shutdown_skipped conservation (P3-7)
+# ---------------------------------------------------------------------------
+
+
+def scenario_shutdown_backlog(context):
+    check(context.slow_write is not None,
+          "shutdown-backlog needs --slow-write (tests/e2e/slow_write.c)")
+    check(context.frame_counter is not None,
+          "shutdown-backlog needs --frame-counter (tests/e2e/frame_counter.c)")
+    scenario = Scenario(context, "s4sb")
+    tag = "s4sb-backlog"
+    frame_len = 2048
+    send_count = 70000
+    try:
+        scenario.create_all()
+        counters = [
+            scenario.start_counter(index, tag, ethertype="0x88b5")
+            for index in range(2)
+        ]
+        destination = mac_bytes(base.HOST_MAC)
+        source = mac_bytes(base.NS_MAC)
+        marker = b"NSMBSB"
+        payload = marker + bytes(
+            index & 0xFF
+            for index in range(frame_len - 14 - 2 - len(marker)))
+        frame = destination + source + struct.pack(">H", 0x88B5) + payload
+        check(len(frame) == frame_len,
+              "internal: backlog frame is {} bytes".format(len(frame)))
+        frame_path = context.art("shutdown-backlog.frame.bin")
+        write_bytes(frame_path, frame)
+        output = context.art("{}.pcapng".format(tag))
+        stats = context.art("{}.stats.jsonl".format(tag))
+        config = write_config(
+            context, tag, output, stats,
+            interface=scenario.mirror.host_if, filter_mode="all",
+            archive="all", queue_depth=65536,
+        )
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = context.slow_write
+        # The bounded 250 ms shutdown drain must not be able to empty the ring:
+        # a slow output device leaves the backlog for the explicit
+        # shutdown_skipped accounting instead of writing all of it.
+        env["NSMBIT_SLOW_WRITE_US"] = "500"
+        scenario.start_capture(config, tag, env=env)
+        scenario.capture.wait_startup(30)
+        scenario.wait_veth_started(["engine-zeek", "engine-suricata"])
+        scenario.capture.send_signal(signal.SIGSTOP)
+        base.wait_process_state(
+            scenario.capture.pid, "T", 15,
+            "capture to stop so the 64MB ring can be filled")
+        base.send_raw_burst(
+            context, scenario.mirror, frame_path, send_count)
+        scenario.capture.send_signal(signal.SIGTERM)
+        scenario.capture.send_signal(signal.SIGCONT)
+        code = scenario.capture.wait(180)
+        log = scenario.capture.log()
+        check(code == 0,
+              "{}: capture exited {}, expected 0:\n{}".format(tag, code, log))
+        check("panic" not in log.lower(),
+              "{}: capture log contains a panic:\n{}".format(tag, log))
+        check("records were still queued after the" in log,
+              "{}: the bounded shutdown drain did not report the backlog:\n{}"
+              .format(tag, log))
+        summary = base.summary_from_log(log)
+        check(summary is not None,
+              "{}: no capture_complete line:\n{}".format(tag, log))
+        check(summary.get("reason") == "signal",
+              "{}: reason is {!r}".format(tag, summary.get("reason")))
+        captured = int(summary.get("packets", "-1"))
+        kernel_drops = int(summary.get("kernel_drops", "-1"))
+        user_drops = int(summary.get("user_drops", "-1"))
+        filtered = int(summary.get("filtered", "-1"))
+        shutdown_drops = int(summary.get("shutdown_drops", "-1"))
+        check(shutdown_drops > 0,
+              "{}: shutdown_drops is {}, the ring backlog was not constructed"
+              .format(tag, shutdown_drops))
+        check(kernel_drops > 0,
+              "{}: kernel_drops is {}, the ring never overflowed".format(
+                  tag, kernel_drops))
+        check(user_drops == 0 and filtered == 0,
+              "{}: user_drops={} filtered={} without malformed records or a "
+              "filter".format(tag, user_drops, filtered))
+        accounted = captured + shutdown_drops + kernel_drops + user_drops + filtered
+        check(
+            accounted == send_count,
+            "{}: capture total is not conserved: captured={} + "
+            "shutdown_drops={} + kernel_drops={} + user_drops={} + "
+            "filtered={} = {}, expected {}".format(
+                tag, captured, shutdown_drops, kernel_drops, user_drops,
+                filtered, accounted, send_count),
+        )
+        complete = veth_complete(log)
+        check(complete is not None,
+              "{}: no veth_complete line:\n{}".format(tag, log))
+        evaluated = int(complete.get("evaluated", "-1"))
+        passed = int(complete.get("passed", "-1"))
+        shutdown_skipped = int(complete.get("shutdown_skipped", "-1"))
+        check(shutdown_skipped > 0,
+              "{}: shutdown_skipped is 0 although the ring held {:d} records"
+              .format(tag, shutdown_drops))
+        check(int(complete.get("shutdown_skipped")) == shutdown_drops,
+              "{}: veth_complete shutdown_skipped {} != stats.shutdown_drops {}"
+              .format(tag, shutdown_skipped, shutdown_drops))
+        check(
+            evaluated == captured + shutdown_skipped,
+            "{}: evaluated={} != captured={} + shutdown_skipped={}".format(
+                tag, evaluated, captured, shutdown_skipped))
+        check(
+            evaluated == passed,
+            "{}: filter=all should count every record as passed: "
+            "evaluated={} passed={}".format(tag, evaluated, passed))
+        assert_global_identity(complete, tag)
+        engines = veth_engine_lines(log)
+        for name in ("engine-zeek", "engine-suricata"):
+            check(engines[name].get("state") == "ok",
+                  "{}: engine {} is not ok: {}".format(
+                      tag, name, engines[name]))
+            check(int(engines[name]["shutdown_skipped"]) == shutdown_skipped,
+                  "{}: engine {} shutdown_skipped is {}, expected {}".format(
+                      tag, name, engines[name].get("shutdown_skipped"),
+                      shutdown_skipped))
+        assert_engine_conservation(engines, passed, tag)
+        meta = stage1.assert_final_meta(
+            stage1.meta_path(output), captured, "signal",
+            "native" if "mode=native" in log else "generic",
+            scenario.mirror.host_if, expected_drops=None,
+            expected_ring_bytes=RING_64, expected_snaplen=9000,
+        )
+        check(meta["stats"]["shutdown_drops"] == shutdown_drops,
+              "{}: meta stats.shutdown_drops {} != summary {}".format(
+                  tag, meta["stats"]["shutdown_drops"], shutdown_drops))
+        events = stage1.assert_stats_events(
+            stats, meta, "signal", captured, require_stats_event=False)
+        check(events[-1]["veth"]["counters"]["shutdown_skipped"]
+              == shutdown_drops,
+              "{}: stop stats veth shutdown_skipped is {}, expected {}".format(
+                  tag, events[-1]["veth"]["counters"].get("shutdown_skipped"),
+                  shutdown_drops))
+        counter_lines = {}
+        for counter in counters:
+            counter.stop()
+            counter_lines[counter.counter_index] = (
+                counter.log().strip().splitlines()[-1])
+        return {
+            "sent": send_count,
+            "captured": captured,
+            "kernel_drops": kernel_drops,
+            "shutdown_drops": shutdown_drops,
+            "shutdown_skipped": shutdown_skipped,
+            "evaluated": evaluated,
+            "engine_shutdown_skipped": {
+                name: int(engines[name]["shutdown_skipped"])
+                for name in ("engine-zeek", "engine-suricata")
+            },
+            "conserved": True,
+            "receiver_lines": counter_lines,
+        }
+    finally:
+        scenario.close()
+
+
+# ---------------------------------------------------------------------------
 # Scenario: throughput records
 # ---------------------------------------------------------------------------
 
@@ -2401,6 +3698,13 @@ def record_throughput_evidence(context, tag, output, stats, complete,
             "paced at 81k pps; it is not a real NIC. 10G line-rate acceptance "
             "is deferred to real hardware; the oversubscription record only "
             "shows that loss is visible in the counters."
+        ),
+        "t1_t0_1g_verified": False,
+        "t1_t0_note": (
+            "T1-T0 is not measured by this throughput record. 1G T1-T0 remains "
+            "an unverified post-hardware gate; the timestamp scenario is a "
+            "600-frame synthetic functional check, not a 1G measurement "
+            "(P3-10)."
         ),
     }
     if extra:
@@ -2593,6 +3897,12 @@ SCENARIOS = {
     "mtu-mismatch": scenario_mtu_mismatch,
     "permission": scenario_permission,
     "backpressure": scenario_backpressure,
+    "multi-port": scenario_multi_port,
+    "parse-failure-boundary": scenario_parse_failure_boundary,
+    "mtu-boundary": scenario_mtu_boundary,
+    "fatal-classification": scenario_fatal_classification,
+    "enetdown-recovery": scenario_enetdown_recovery,
+    "shutdown-backlog": scenario_shutdown_backlog,
     "throughput-1g": scenario_throughput_1g,
     "oversubscription-record": scenario_oversubscription_record,
 }
@@ -2611,6 +3921,9 @@ def build_parser():
     )
     parser.add_argument("--slow-sendto",
                         help="LD_PRELOAD that slows AF_PACKET sendto (backpressure)")
+    parser.add_argument("--slow-write",
+                        help="LD_PRELOAD that slows write(2) on regular files "
+                             "(shutdown backlog)")
     parser.add_argument("--raw-flood",
                         help="C frame flooder used by the throughput records")
     parser.add_argument("--frame-counter",

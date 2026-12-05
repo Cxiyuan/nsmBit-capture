@@ -364,7 +364,9 @@ def receive_stream(args):
     SHA-256 and a kernel (or userspace) arrival timestamp is written to
     ``--out``. ``--allow-timeout`` lets fault-isolation tests stop at a
     deadline instead of expecting every frame (the other engine is asserted
-    separately).
+    separately). ``--require-kernel-timestamp`` turns a missing
+    SO_TIMESTAMPNS/SCM_TIMESTAMPNS value into a hard failure instead of a
+    userspace fallback (P3-9).
     """
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
     force_socket_buffer(sock, "SO_RCVBUFFORCE", 33, 64 * 1024 * 1024)
@@ -376,8 +378,16 @@ def receive_stream(args):
     try:
         sock.setsockopt(socket.SOL_SOCKET, timestamp_constant, 1)
         timestamp_mode = "kernel-realtime-ns"
-    except OSError:
-        pass
+    except OSError as error:
+        if args.require_kernel_timestamp:
+            print(
+                "recv-stream FAILED: kernel SO_TIMESTAMPNS is unavailable "
+                "({}); a userspace fallback is not accepted (P3-9)".format(
+                    error),
+                file=sys.stderr,
+            )
+            sock.close()
+            return 1
     auxdata_enabled = False
     try:
         sock.setsockopt(SOL_PACKET, PACKET_AUXDATA, 1)
@@ -397,6 +407,7 @@ def receive_stream(args):
 
     records = []
     other_packet_type = 0
+    kernel_timestamp_missing = False
     deadline = time.monotonic() + args.timeout
     write_json(
         args.ready_file,
@@ -418,9 +429,15 @@ def receive_stream(args):
                     )
                     arrival = kernel_timestamp_ns(ancdata)
                     if arrival is None:
+                        if args.require_kernel_timestamp:
+                            kernel_timestamp_missing = True
+                            break
                         arrival = time.time_ns()
                         timestamp_mode = "userspace-time-ns"
                 else:
+                    if args.require_kernel_timestamp:
+                        kernel_timestamp_missing = True
+                        break
                     frame, address = sock.recvfrom(65535)
                     arrival = time.time_ns()
             except socket.timeout:
@@ -480,6 +497,13 @@ def receive_stream(args):
     }
     write_json(args.out, result)
 
+    if kernel_timestamp_missing:
+        print(
+            "recv-stream FAILED: SCM_TIMESTAMPNS ancillary data is missing; a "
+            "userspace fallback is not accepted for T1-T0 (P3-9)",
+            file=sys.stderr,
+        )
+        return 1
     if complete:
         print(
             "recv-stream received={} expected={} timestamp_mode={}".format(
@@ -562,6 +586,9 @@ def build_parser():
     stream_recv.add_argument("--frames-out")
     stream_recv.add_argument("--ready-file", required=True)
     stream_recv.add_argument("--allow-timeout", action="store_true")
+    stream_recv.add_argument(
+        "--require-kernel-timestamp", action="store_true",
+        help="fail instead of falling back to userspace times (P3-9)")
     stream_recv.set_defaults(func=receive_stream)
 
     return parser

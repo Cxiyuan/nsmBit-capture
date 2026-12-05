@@ -87,7 +87,11 @@ jobs:
       # 1000 distinct frames: every engine veth must carry one full copy, with
       # identical content/length/order on both engines and in the pcapng. The
       # bidirectional run interleaves A->B and B->A and requires both
-      # directions on the same aggregate veth of both engines.
+      # directions on the same aggregate veth of both engines. The multi-port
+      # run uses two [[capture]] ports sharing one [veth] plan: both engines
+      # receive the union without cross-port contamination, each port keeps its
+      # own pcapng/meta/stats, veth_complete conserves every frame, and a
+      # missing second port fails only that port (P2-5).
       - name: Run dual-copy and bidirectional delivery tests
         run: |
           set -o pipefail
@@ -97,6 +101,7 @@ jobs:
             --artifacts "$PWD/artifacts" \
             --scenario dual-copy \
             --scenario bidirectional \
+            --scenario multi-port \
             --os-label "${{ matrix.os }}" 2>&1 | tee "stage4-veth-copy-${{ matrix.os }}.log"
 
       - name: Upload delivery evidence
@@ -136,7 +141,10 @@ jobs:
       # non-IP drop+count, VLAN/QinQ inner parsing with tags preserved, IPv6
       # extension headers/fragments, and archive_filter=veth vs all. The
       # truncated-header case proves a snaplen-cut header is forwarded and
-      # counted instead of silently dropped.
+      # counted instead of silently dropped. The parse-failure boundary proves
+      # a contradicted IPv4 total length / IPv6 payload length is parse_failure
+      # (dropped by default, forwarded with parse_failure=pass) and that UDP
+      # bytes sitting in Ethernet padding are never read as ports.
       - name: Run the symmetric filter matrix and truncated-header case
         run: |
           set -o pipefail
@@ -147,6 +155,7 @@ jobs:
             --scenario filter-matrix \
             --scenario truncated-header \
             --scenario no-l3-release \
+            --scenario parse-failure-boundary \
             --os-label "${{ matrix.os }}" 2>&1 | tee "stage4-filter-${{ matrix.os }}.log"
 
       - name: Upload filter evidence
@@ -219,8 +228,12 @@ jobs:
       # Verifies the pcapng IDB is 10^-6 s and its EPB timestamps are wall
       # clock (CLOCK_REALTIME), then measures T1-T0 with the same clock:
       # pcapng T0 vs the kernel SO_TIMESTAMPNS receive time on the engine veth.
+      # The kernel ancillary timestamp is mandatory (P3-9): a missing
+      # SCM_TIMESTAMPNS fails the run, userspace fallback is not accepted.
       # p99 and max must be <= 10 ms; the internal T_send-T0 histogram is
       # reported as well. No realtime-minus-monotonic subtraction is used.
+      # This 600-frame synthetic run is a functional check, NOT a 1G T1-T0
+      # verification (P3-10); 1G T1-T0 remains a post-hardware gate.
       - name: Run timestamp and T1-T0 measurement
         run: |
           set -o pipefail
@@ -273,6 +286,12 @@ jobs:
       # Missing / removed veth isolation, MTU mismatch refusal and counted
       # mtu_errors, unprivileged permission failure, and a filled bounded
       # queue without blocking capture or the pcapng.
+      # Additional boundary cases: required_mtu = snaplen-14 (MTU 8985 refused,
+      # 8986/9000 accepted, 1485 refused for snaplen 1500 with the exact hint);
+      # the frame that observes ENODEV is send_errors, post-failure frames are
+      # engine_failed_skipped, already-queued frames are
+      # shutdown_queue_dropped, with exact conservation; ENETDOWN is transient
+      # (send_errors, path enabled, recovery) while only ENODEV/ENXIO fails it.
       - name: Run lifecycle, fault, permission and backpressure tests
         run: |
           set -o pipefail
@@ -286,6 +305,9 @@ jobs:
             --scenario both-engine-failure \
             --scenario engine-removal \
             --scenario mtu-mismatch \
+            --scenario mtu-boundary \
+            --scenario fatal-classification \
+            --scenario enetdown-recovery \
             --scenario permission \
             --scenario backpressure \
             --os-label "ubuntu-24.04-lifecycle" 2>&1 | tee stage4-lifecycle.log
@@ -324,13 +346,20 @@ jobs:
             tests/e2e/raw_flood.c
           cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/frame_counter" \
             tests/e2e/frame_counter.c
+          cc -shared -fPIC -O2 -o "$RUNNER_TEMP/slow_write.so" \
+            tests/e2e/slow_write.c
 
       # 1G functional record: 1500-byte frames paced at 81k pps for 2 s. It
       # asserts capture accounting (captured + drops == sent) and the veth
       # counter conservation; pps/CPU/captured/drops are recorded, not gated.
       # The 64-byte burst records that loss is visible in the counters; 10G
       # line-rate acceptance remains on real hardware.
-      - name: Run 1G functional record and oversubscription record
+      # The shutdown-backlog run freezes the consumer, fills the 64MB ring with
+      # 70000 x 2048-byte frames through a slow output device, then stops:
+      # every record is either captured, dropped, or counted as
+      # shutdown_drops/engine shutdown_skipped, and the per-engine sum includes
+      # shutdown_skipped (P3-7).
+      - name: Run 1G/oversubscription records and shutdown backlog
         run: |
           set -o pipefail
           umask 077
@@ -339,9 +368,11 @@ jobs:
             --artifacts "$PWD/artifacts" \
             --raw-flood "$RUNNER_TEMP/raw_flood" \
             --frame-counter "$RUNNER_TEMP/frame_counter" \
+            --slow-write "$RUNNER_TEMP/slow_write.so" \
             --build-label release \
             --scenario throughput-1g \
             --scenario oversubscription-record \
+            --scenario shutdown-backlog \
             --os-label "ubuntu-24.04-stage4-throughput" 2>&1 | tee stage4-throughput.log
 
       - name: Upload throughput evidence
