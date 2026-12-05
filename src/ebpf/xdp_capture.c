@@ -61,11 +61,6 @@ typedef unsigned long long __u64;
  * frames (jumbo / unusual MTU) use a maximum-size slot. */
 #define CAPTURE_INLINE_BYTES 2048
 
-/* Header stack buffer used only when the symmetric filter is enabled. 128
- * bytes cover Ethernet + two VLAN tags + IPv4 options (82 bytes) and the
- * IPv6 base header plus typical extension chains. Longer chains are counted
- * as parse failures, never silently dropped. */
-#define HDR_BUF_BYTES 128
 #define MAX_VLAN_TAGS 2
 #define MAX_IPV6_EXT_HEADERS 8
 
@@ -281,34 +276,43 @@ static __attribute__((always_inline)) int is_vlan(__u16 ethertype) {
            ethertype == ETH_P_8021Q_OLD;
 }
 
-static __attribute__((always_inline)) int read_u16(const __u8 *buf, __u32 len,
+/* All packet reads go through bpf_xdp_load_bytes(), so the helper, not the
+ * verifier, proves every offset is inside the frame. Parsing therefore never
+ * indexes a stack array with a variable offset. */
+static __attribute__((always_inline)) int load_u8(struct xdp_md_min *ctx,
+                                                  __u32 off, __u8 *out) {
+    return bpf_xdp_load_bytes(ctx, off, out, 1) < 0 ? -1 : 0;
+}
+
+static __attribute__((always_inline)) int load_u16(struct xdp_md_min *ctx,
                                                    __u32 off, __u16 *out) {
-    if (off > len || len - off < 2)
+    __u8 tmp[2];
+    if (bpf_xdp_load_bytes(ctx, off, tmp, 2) < 0)
         return -1;
-    *out = (__u16)(((__u16)buf[off] << 8) | (__u16)buf[off + 1]);
+    *out = (__u16)(((__u16)tmp[0] << 8) | (__u16)tmp[1]);
     return 0;
 }
 
-static __attribute__((always_inline)) int parse_l2(const __u8 *hdr,
-                                                   __u32 hdr_len,
-                                                   struct l2_info *out) {
-    if (hdr_len < 14)
-        return -1;
+static __attribute__((always_inline)) int load_bytes(struct xdp_md_min *ctx,
+                                                     __u32 off, void *dst,
+                                                     __u32 len) {
+    return bpf_xdp_load_bytes(ctx, off, dst, len) < 0 ? -1 : 0;
+}
 
+static __attribute__((always_inline)) int parse_l2(struct xdp_md_min *ctx,
+                                                   struct l2_info *out) {
     __u32 off = 12;
     __u16 ethertype;
-    if (read_u16(hdr, hdr_len, off, &ethertype) != 0)
+    if (load_u16(ctx, off, &ethertype) != 0)
         return -1;
 
 #pragma unroll
     for (int i = 0; i < MAX_VLAN_TAGS; i++) {
         if (!is_vlan(ethertype))
             break;
-        __u16 inner = 0;
-        if (read_u16(hdr, hdr_len, off + 4, &inner) != 0)
+        if (load_u16(ctx, off + 4, &ethertype) != 0)
             return -1;
         off += 4;
-        ethertype = inner;
     }
     if (is_vlan(ethertype))
         return -2; /* more than two tags */
@@ -318,107 +322,134 @@ static __attribute__((always_inline)) int parse_l2(const __u8 *hdr,
     return 0;
 }
 
-static __attribute__((always_inline)) int parse_ipv4(const __u8 *hdr,
-                                                     __u32 hdr_len, __u32 off,
-                                                     struct pkt_info *out) {
-    if (off > hdr_len || hdr_len - off < 20)
+static __attribute__((always_inline)) int parse_ipv4(
+    struct xdp_md_min *ctx, __u32 off, __u32 pkt_len, struct pkt_info *out) {
+    __u8 version_ihl;
+    if (off > pkt_len || pkt_len - off < 20)
         return -1;
-
-    __u8 version_ihl = hdr[off];
+    if (load_u8(ctx, off, &version_ihl) != 0)
+        return -1;
     if ((version_ihl >> 4) != 4)
         return -1;
     __u32 header_len = ((__u32)(version_ihl & 0x0f)) * 4;
     if (header_len < 20)
         return -1;
-    if (off > hdr_len || hdr_len - off < header_len)
+    if (off > pkt_len || pkt_len - off < header_len)
         return -1;
 
-    __u16 fragment = ((__u16)hdr[off + 6] << 8) | (__u16)hdr[off + 7];
+    __u16 fragment;
+    __u8 proto;
+    if (load_u16(ctx, off + 6, &fragment) != 0)
+        return -1;
+    if (load_u8(ctx, off + 9, &proto) != 0)
+        return -1;
+    if (load_bytes(ctx, off + 12, out->src, 4) != 0)
+        return -1;
+    if (load_bytes(ctx, off + 16, out->dst, 4) != 0)
+        return -1;
+
     out->family = 4;
-    out->proto = hdr[off + 9];
+    out->proto = proto;
     out->has_ports = 0;
-    __builtin_memcpy(out->src, hdr + off + 12, 4);
-    __builtin_memcpy(out->dst, hdr + off + 16, 4);
 
     __u32 l4 = off + header_len;
     out->l4_off = l4;
     if ((fragment & 0x1fff) == 0 &&
-        (out->proto == IPPROTO_TCP || out->proto == IPPROTO_UDP) &&
-        l4 <= hdr_len && hdr_len - l4 >= 4) {
-        out->sport = ((__u16)hdr[l4] << 8) | (__u16)hdr[l4 + 1];
-        out->dport = ((__u16)hdr[l4 + 2] << 8) | (__u16)hdr[l4 + 3];
-        out->has_ports = 1;
+        (proto == IPPROTO_TCP || proto == IPPROTO_UDP) && l4 <= pkt_len &&
+        pkt_len - l4 >= 4) {
+        if (load_u16(ctx, l4, &out->sport) == 0 &&
+            load_u16(ctx, l4 + 2, &out->dport) == 0)
+            out->has_ports = 1;
     }
     return 0;
 }
 
-static __attribute__((always_inline)) int parse_ipv6(const __u8 *hdr,
-                                                     __u32 hdr_len, __u32 off,
-                                                     struct pkt_info *out) {
-    if (off > hdr_len || hdr_len - off < 40)
+static __attribute__((always_inline)) int parse_ipv6(
+    struct xdp_md_min *ctx, __u32 off, __u32 pkt_len, struct pkt_info *out) {
+    if (off > pkt_len || pkt_len - off < 40)
         return -1;
-    if ((hdr[off] >> 4) != 6)
+    __u8 version;
+    if (load_u8(ctx, off, &version) != 0)
+        return -1;
+    if ((version >> 4) != 6)
         return -1;
 
-    __u8 next_header = hdr[off + 6];
+    __u8 next_header;
+    if (load_u8(ctx, off + 6, &next_header) != 0)
+        return -1;
+    if (load_bytes(ctx, off + 8, out->src, 16) != 0)
+        return -1;
+    if (load_bytes(ctx, off + 24, out->dst, 16) != 0)
+        return -1;
+
     out->family = 6;
     out->proto = next_header;
     out->has_ports = 0;
-    __builtin_memcpy(out->src, hdr + off + 8, 16);
-    __builtin_memcpy(out->dst, hdr + off + 24, 16);
 
     __u32 cursor = off + 40;
     __u8 fragment_seen = 0;
     __u8 fragment_first = 1;
+    __u8 finished = 0;
+
 #pragma unroll
     for (int i = 0; i < MAX_IPV6_EXT_HEADERS; i++) {
         if (next_header == IPPROTO_TCP || next_header == IPPROTO_UDP ||
-            next_header == IPPROTO_ICMPV6 || next_header == IPPROTO_NONE)
+            next_header == IPPROTO_ICMPV6 || next_header == IPPROTO_NONE) {
+            finished = 1;
             break;
+        }
 
         if (next_header == 0 || next_header == 43 || next_header == 60) {
-            if (cursor > hdr_len || hdr_len - cursor < 2)
+            __u8 next;
+            __u8 length_units;
+            if (load_u8(ctx, cursor, &next) != 0 ||
+                load_u8(ctx, cursor + 1, &length_units) != 0)
                 return -1;
-            __u8 next = hdr[cursor];
-            __u32 extension_len = ((__u32)hdr[cursor + 1] + 1) * 8;
-            cursor += extension_len;
-            if (cursor > hdr_len)
+            cursor += ((__u32)length_units + 1) * 8;
+            if (cursor > pkt_len)
                 return -1;
             next_header = next;
         } else if (next_header == 51) {
-            if (cursor > hdr_len || hdr_len - cursor < 2)
+            __u8 next;
+            __u8 length_units;
+            if (load_u8(ctx, cursor, &next) != 0 ||
+                load_u8(ctx, cursor + 1, &length_units) != 0)
                 return -1;
-            __u8 next = hdr[cursor];
-            __u32 extension_len = ((__u32)hdr[cursor + 1] + 2) * 4;
-            cursor += extension_len;
-            if (cursor > hdr_len)
+            cursor += ((__u32)length_units + 2) * 4;
+            if (cursor > pkt_len)
                 return -1;
             next_header = next;
         } else if (next_header == 44) {
-            if (cursor > hdr_len || hdr_len - cursor < 8)
+            __u8 next;
+            __u16 fragment;
+            if (load_u8(ctx, cursor, &next) != 0 ||
+                load_u16(ctx, cursor + 2, &fragment) != 0)
                 return -1;
-            __u8 next = hdr[cursor];
-            __u16 fragment =
-                ((__u16)hdr[cursor + 2] << 8) | (__u16)hdr[cursor + 3];
             fragment_seen = 1;
             fragment_first = (fragment >> 3) == 0;
             cursor += 8;
-            if (cursor > hdr_len)
+            if (cursor > pkt_len)
                 return -1;
             next_header = next;
         } else {
+            finished = 1;
             break;
         }
     }
+    if (next_header == IPPROTO_TCP || next_header == IPPROTO_UDP ||
+        next_header == IPPROTO_ICMPV6 || next_header == IPPROTO_NONE)
+        finished = 1;
+    if (!finished)
+        return -1; /* more extension headers than the documented maximum */
 
     out->proto = next_header;
     out->l4_off = cursor;
     if ((next_header == IPPROTO_TCP || next_header == IPPROTO_UDP) &&
-        (!fragment_seen || fragment_first) && cursor <= hdr_len &&
-        hdr_len - cursor >= 4) {
-        out->sport = ((__u16)hdr[cursor] << 8) | (__u16)hdr[cursor + 1];
-        out->dport = ((__u16)hdr[cursor + 2] << 8) | (__u16)hdr[cursor + 3];
-        out->has_ports = 1;
+        (!fragment_seen || fragment_first) && cursor <= pkt_len &&
+        pkt_len - cursor >= 4) {
+        if (load_u16(ctx, cursor, &out->sport) == 0 &&
+            load_u16(ctx, cursor + 2, &out->dport) == 0)
+            out->has_ports = 1;
     }
     return 0;
 }
@@ -450,15 +481,15 @@ static __attribute__((always_inline)) int proto_match(__u8 proto) {
 }
 
 static __attribute__((always_inline)) void classify(
-    const __u8 *hdr, __u32 hdr_len, const struct xdp_filter_config *cfg,
-    __u32 snaplen, __u32 pkt_len, struct decision *out) {
+    struct xdp_md_min *ctx, const struct xdp_filter_config *cfg, __u32 snaplen,
+    __u32 pkt_len, struct decision *out) {
     out->send = 1;
     out->category = CAT_MATCH;
     out->truncated = 0;
     out->flags_valid = 1;
 
     struct l2_info l2 = {0};
-    int rc = parse_l2(hdr, hdr_len, &l2);
+    int rc = parse_l2(ctx, &l2);
     if (rc != 0) {
         out->send = (cfg->flags & CFG_PARSE_FAILURE_PASS) ? 1 : 0;
         out->category = CAT_PARSE_FAILURE;
@@ -473,9 +504,9 @@ static __attribute__((always_inline)) void classify(
 
     struct pkt_info packet = {0};
     if (l2.ethertype == ETH_P_IP)
-        rc = parse_ipv4(hdr, hdr_len, l2.l3_off, &packet);
+        rc = parse_ipv4(ctx, l2.l3_off, pkt_len, &packet);
     else
-        rc = parse_ipv6(hdr, hdr_len, l2.l3_off, &packet);
+        rc = parse_ipv6(ctx, l2.l3_off, pkt_len, &packet);
     if (rc != 0) {
         out->send = (cfg->flags & CFG_PARSE_FAILURE_PASS) ? 1 : 0;
         out->category = CAT_PARSE_FAILURE;
@@ -565,7 +596,7 @@ int xdp_capture(struct xdp_md_min *ctx) {
     if (data_end <= data)
         return XDP_PASS;
 
-    __u64 pkt_len = (__u64)(data_end - data);
+    __u32 pkt_len = (__u32)(data_end - data);
 
     __u32 key = 0;
     __u64 snaplen = DEFAULT_SNAPLEN;
@@ -595,20 +626,8 @@ int xdp_capture(struct xdp_md_min *ctx) {
     decision.truncated = 0;
     decision.flags_valid = (mode != FILTER_MODE_DISABLED) ? 1 : 0;
 
-    if (mode == FILTER_MODE_SYMMETRIC) {
-        __u32 hdr_len = (__u32)pkt_len;
-        if (hdr_len > HDR_BUF_BYTES)
-            hdr_len = HDR_BUF_BYTES;
-        __u8 hdr[HDR_BUF_BYTES];
-        __builtin_memset(hdr, 0, HDR_BUF_BYTES);
-        long loaded = bpf_xdp_load_bytes(ctx, 0, hdr, hdr_len);
-        if (loaded < 0) {
-            count_drop();
-            return XDP_PASS;
-        }
-        classify(hdr, hdr_len, &cfg, (__u32)snaplen, (__u32)pkt_len,
-                 &decision);
-    }
+    if (mode == FILTER_MODE_SYMMETRIC)
+        classify(ctx, &cfg, (__u32)snaplen, pkt_len, &decision);
 
     int copy_needed = (cfg.flags & CFG_ARCHIVE_ALL) || decision.send;
     if (!copy_needed) {
@@ -618,10 +637,9 @@ int xdp_capture(struct xdp_md_min *ctx) {
 
     __u32 record_flags = 0;
     if (decision.flags_valid)
-        record_flags =
-            (__u32)(decision.send ? 1 : 0) |
-            ((__u32)decision.category << 1);
-    __u32 orig_len = ((__u32)pkt_len & RECORD_ORIG_LEN_MASK) |
+        record_flags = (__u32)(decision.send ? 1 : 0) |
+                       ((__u32)decision.category << 1);
+    __u32 orig_len = (pkt_len & RECORD_ORIG_LEN_MASK) |
                      (record_flags << RECORD_FLAG_SHIFT);
 
     void *payload;
