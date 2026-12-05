@@ -28,6 +28,7 @@ use super::ids::new_session_id;
 use super::journal::StatsJournal;
 use super::limits;
 use super::meta::{CaptureStats, SessionInfo};
+use super::veth::{self, VethHandle, VethPlan};
 use super::RingBufferObject;
 use crate::backend::aya_backend::AyaBackend;
 use crate::capture::{
@@ -117,6 +118,17 @@ pub fn run(
         None => None,
     };
 
+    // Stage-4 veth delivery is config-file only. A legacy --filter on the same
+    // process would compete with the symmetric veth filter, so the combination
+    // is rejected before any capture starts.
+    let veth_plan = veth::VethPlan::from_file(file.as_ref())?;
+    if veth_plan.is_some() && (explicit.filter || args.filter.is_some()) {
+        return Err(usage(
+            "--filter cannot be combined with [veth]; configure [veth.symmetric] once, or set \
+             `filter = \"all\"` under [veth] to deliver every frame",
+        ));
+    }
+
     // A `[[capture]]` array selects the multi-port path. Without it the
     // single-port command line, configuration semantics and file contract are
     // unchanged (screen/stats output only gained additive fields).
@@ -128,7 +140,7 @@ pub fn run(
                      port or remove the key to use single-port mode",
                 ));
             }
-            return multi::run(&args, explicit, config_file, objects);
+            return multi::run(&args, explicit, config_file, objects, veth_plan.as_ref());
         }
     }
 
@@ -139,7 +151,7 @@ pub fn run(
     // creating any capture artefact. See `config::ensure_writable_target`.
     if args.check_config {
         check_config_paths(&config)?;
-        print_check_ok(&config);
+        print_check_ok(&config, veth_plan.as_ref());
         return Ok(0);
     }
 
@@ -176,7 +188,21 @@ pub fn run(
     }
 
     install_signal_handlers()?;
-    run_session(&config, object, ifindex, reserve_bytes)
+
+    // The veth plan is started once the process is allowed to touch the
+    // network. A per-engine failure is isolated inside `veth::start`; capture
+    // and the pcapng archive continue, and the exit code exposes the failure.
+    let (veth_runtime, veth_handle) = veth::start(veth_plan.as_ref(), config.snaplen);
+    let session_result = run_session(&config, object, ifindex, reserve_bytes, veth_handle);
+    let veth_report = veth_runtime.map(veth::VethRuntime::shutdown);
+    if let Some(report) = &veth_report {
+        report.print();
+    }
+    let mut code = session_result?;
+    if veth_report.as_ref().is_some_and(|report| report.failed()) {
+        code = worst_exit_code(code, 4);
+    }
+    Ok(code)
 }
 
 /// Resolves the effective single-port configuration: `--config` file values
@@ -429,7 +455,7 @@ fn check_target(path: &Path, label: &str) -> Result<(), ProbeError> {
     config::ensure_writable_target(path, label)
 }
 
-fn print_check_ok(config: &Config) {
+fn print_check_ok(config: &Config, veth: Option<&VethPlan>) {
     let filter = config
         .filter
         .as_ref()
@@ -444,10 +470,13 @@ fn print_check_ok(config: &Config) {
         .reserve_size
         .map(|bytes| bytes.to_string())
         .unwrap_or_else(|| "auto".to_string());
+    let veth = veth
+        .map(VethPlan::describe)
+        .unwrap_or_else(|| "off".to_string());
     println!(
         "config_ok iface={} output={} snaplen={} duration_seconds={} max_file_size={} \
          ring_buffer_bytes={} reserve_size={reserve} stats_jsonl={stats_jsonl} \
-         stats_interval_seconds={} filter={filter} promisc={}",
+         stats_interval_seconds={} filter={filter} veth={veth} promisc={}",
         config.iface,
         config.output.display(),
         config.snaplen,
@@ -457,6 +486,17 @@ fn print_check_ok(config: &Config) {
         config.stats_interval.as_secs(),
         if config.set_promisc { "on" } else { "off" }
     );
+}
+
+/// Worst exit-code class between two codes, using the documented order
+/// internal (6) > I/O/resource (5) > permission (3) > interface (4) > usage (2).
+fn worst_exit_code(current: i32, extra: i32) -> i32 {
+    for candidate in [6, 5, 3, 4, 2] {
+        if current == candidate || extra == candidate {
+            return candidate;
+        }
+    }
+    0
 }
 
 fn check_platform() -> Result<(), ProbeError> {
@@ -494,6 +534,7 @@ fn run_session(
     object: &RingBufferObject,
     ifindex: u32,
     reserve_bytes: u64,
+    veth: Option<VethHandle>,
 ) -> Result<i32, ProbeError> {
     let promisc_guard = if config.set_promisc {
         Some(PromiscGuard::enable(&config.iface)?)
@@ -555,8 +596,14 @@ fn run_session(
     let start_wall = SystemTime::now();
     let start = Instant::now();
     let mut stats = CaptureStats::default();
+    let veth_start = veth.as_ref().map(VethHandle::snapshot);
 
-    if let Err(error) = info.write_running(&stats, start_wall, Duration::ZERO) {
+    if let Err(error) = info.write_running_with_veth(
+        &stats,
+        start_wall,
+        Duration::ZERO,
+        veth_start.as_ref(),
+    ) {
         abort_setup(Some(writer), &mut backend);
         return Err(error);
     }
@@ -619,6 +666,7 @@ fn run_session(
         &mut stats,
         start,
         reserve_bytes,
+        veth.as_ref(),
     );
 
     Ok(finish_session(
@@ -632,6 +680,7 @@ fn run_session(
         start_wall,
         loop_result,
         promisc_guard,
+        veth.as_ref(),
     ))
 }
 
@@ -647,6 +696,7 @@ fn finish_session(
     start_wall: SystemTime,
     loop_result: Result<LoopEnd, ProbeError>,
     promisc_guard: Option<PromiscGuard>,
+    veth: Option<&VethHandle>,
 ) -> i32 {
     let mut failures: Vec<ProbeError> = Vec::new();
     let (mut reason, writer) = match loop_result {
@@ -705,12 +755,22 @@ fn finish_session(
         // With the producer detached this loop terminates: the ring buffer
         // can no longer grow. Parse/filter the backlog so only records that
         // would have reached the pcapng file are counted as shutdown loss.
-        let filter = config.filter.as_ref();
+        // The veth copies of this backlog are not sent (the archive is already
+        // finalised and the delivery threads are about to stop), but they are
+        // classified and counted as `shutdown_skipped`, never silently lost.
         backend.drain_available(usize::MAX, &mut |data| {
             match parse_record(data) {
                 None => stats.user_drops = stats.user_drops.saturating_add(1),
                 Some(record) => {
-                    if filter.is_none_or(|filter| filter.matches(record.payload)) {
+                    let archive = if let Some(handle) = veth {
+                        handle.note_shutdown_skipped(record.payload, record.orig_len)
+                    } else {
+                        config
+                            .filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.matches(record.payload))
+                    };
+                    if archive {
                         shutdown_drops = shutdown_drops.saturating_add(1);
                     } else {
                         stats.filtered = stats.filtered.saturating_add(1);
@@ -755,6 +815,9 @@ fn finish_session(
         .unwrap_or(Duration::ZERO)
         .as_secs();
 
+    // Snapshot after the shutdown drain so `shutdown_skipped` is included.
+    let veth_json = veth.map(VethHandle::snapshot);
+
     if let Some(journal) = journal.as_mut() {
         if reason == ExitReason::Error {
             if let Some(message) = failures.first().map(|error| error.to_string()) {
@@ -766,9 +829,13 @@ fn finish_session(
                 }
             }
         }
-        if let Err(error) =
-            journal.stop_with_shutdown(stats, duration_seconds, reason.as_str(), shutdown_drops)
-        {
+        if let Err(error) = journal.stop_with_veth(
+            stats,
+            duration_seconds,
+            reason.as_str(),
+            shutdown_drops,
+            veth_json.as_ref(),
+        ) {
             // The `stop` event is part of the contract; losing it is a write
             // failure, so the process must exit non-zero.
             failures.push(error);
@@ -781,13 +848,14 @@ fn finish_session(
     // must not keep claiming `exit_reason: "signal"` for a failed shutdown
     // (issue #9 P3-1).
     let primary_error = failures.first().map(|error| error.to_string());
-    if let Err(error) = info.write_final_with_shutdown(
+    if let Err(error) = info.write_final_with_veth(
         stats,
         start_wall,
         end_wall,
         reason.as_str(),
         primary_error.as_deref(),
         shutdown_drops,
+        veth_json.as_ref(),
     ) {
         // The running marker must not outlive the process.
         discard_stale_running_meta(info);
@@ -948,6 +1016,7 @@ fn capture_loop(
     stats: &mut CaptureStats,
     start: Instant,
     reserve_bytes: u64,
+    veth: Option<&VethHandle>,
 ) -> Result<LoopEnd, ProbeError> {
     let offset_ns = wall_clock_offset_ns();
     let mut last_timestamp_ns = i64::MIN;
@@ -977,6 +1046,21 @@ fn capture_loop(
                         stats.filtered = stats.filtered.saturating_add(1);
                         return true;
                     }
+                }
+
+                // Stage-4 veth delivery. Classification happens once and is
+                // shared by the engine copies and (by default) the archive, so
+                // the engine sees approximately what the pcapng file contains.
+                // `ingest` only enqueues a non-blocking copy per engine.
+                let archive = if let Some(handle) = veth {
+                    let decision = handle.ingest(record.payload, record.ts_ns, record.orig_len);
+                    handle.archive_allows(&decision)
+                } else {
+                    true
+                };
+                if !archive {
+                    stats.filtered = stats.filtered.saturating_add(1);
+                    return true;
                 }
 
                 let captured_len = record.payload.len().min(config.snaplen as usize) as u32;
@@ -1099,8 +1183,17 @@ fn capture_loop(
                 stats.user_drops,
                 stats.filtered
             );
+            if let Some(handle) = veth {
+                println!("{}", handle.summary_line());
+            }
+            let veth_snapshot = veth.map(VethHandle::snapshot);
             if let Some(journal) = journal.as_deref_mut() {
-                if let Err(error) = journal.stats(stats, elapsed_seconds) {
+                let result = if let Some(snapshot) = veth_snapshot.as_ref() {
+                    journal.stats_with_veth(stats, elapsed_seconds, 0, Some(snapshot))
+                } else {
+                    journal.stats(stats, elapsed_seconds)
+                };
+                if let Err(error) = result {
                     if let Ok(space) = limits::disk_space(output_parent(&config.output)) {
                         if space.free_bytes < reserve_bytes {
                             return Ok(LoopEnd::Stopped(ExitReason::DiskFull));

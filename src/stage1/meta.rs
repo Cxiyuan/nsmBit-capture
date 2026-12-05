@@ -61,7 +61,27 @@ impl SessionInfo {
         start: SystemTime,
         elapsed: Duration,
     ) -> Result<(), ProbeError> {
-        self.write(&self.render(stats, start, None, elapsed.as_secs(), None, None, 0))
+        self.write_running_with_veth(stats, start, elapsed, None)
+    }
+
+    /// Running metadata with the process-wide veth snapshot (stage 4).
+    pub fn write_running_with_veth(
+        &self,
+        stats: &CaptureStats,
+        start: SystemTime,
+        elapsed: Duration,
+        veth: Option<&Value>,
+    ) -> Result<(), ProbeError> {
+        self.write(&self.render(
+            stats,
+            start,
+            None,
+            elapsed.as_secs(),
+            None,
+            None,
+            0,
+            veth,
+        ))
     }
 
     /// Final metadata without a shutdown backlog count (schema-v1 callers).
@@ -90,6 +110,33 @@ impl SessionInfo {
         error: Option<&str>,
         shutdown_drops: u64,
     ) -> Result<(), ProbeError> {
+        self.write_final_with_veth(
+            stats,
+            start,
+            end,
+            exit_reason,
+            error,
+            shutdown_drops,
+            None,
+        )
+    }
+
+    /// Final metadata with the process-wide veth snapshot (stage 4).
+    ///
+    /// The veth counters are a live snapshot taken when this session finishes;
+    /// for multi-port captures the authoritative total is the process-level
+    /// `veth_complete` line printed after the delivery threads stop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_final_with_veth(
+        &self,
+        stats: &CaptureStats,
+        start: SystemTime,
+        end: SystemTime,
+        exit_reason: &str,
+        error: Option<&str>,
+        shutdown_drops: u64,
+        veth: Option<&Value>,
+    ) -> Result<(), ProbeError> {
         let duration = end
             .duration_since(start)
             .unwrap_or(Duration::ZERO)
@@ -102,6 +149,7 @@ impl SessionInfo {
             Some(exit_reason),
             error,
             shutdown_drops,
+            veth,
         ))
     }
     #[allow(clippy::too_many_arguments)]
@@ -114,6 +162,7 @@ impl SessionInfo {
         exit_reason: Option<&str>,
         error: Option<&str>,
         shutdown_drops: u64,
+        veth: Option<&Value>,
     ) -> Value {
         json!({
             "schema_version": SCHEMA_VERSION,
@@ -128,6 +177,7 @@ impl SessionInfo {
             "snaplen": self.snaplen,
             "ring_buffer_bytes": self.ring_buffer_bytes,
             "filter": self.filter.as_ref().map(PacketFilter::to_json),
+            "veth": veth,
             "stats": {
                 "packets": stats.packets,
                 "bytes": stats.bytes,

@@ -28,6 +28,7 @@ pub mod journal;
 pub mod limits;
 pub mod meta;
 pub mod session;
+pub mod veth;
 
 pub use session::run;
 
