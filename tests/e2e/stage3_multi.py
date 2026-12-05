@@ -35,15 +35,35 @@ Scenarios:
                      it and its files are complete and not deleted. The
                      failure appears when the journal needs a new page, since
                      appends into its already-allocated page still succeed.
+  pcapng-write-isolation
+                 P2 #10 (issue #10) the other half of the same contract: one
+                 port's output pcapng (not its stats journal) is placed on a
+                 genuinely small 4 MiB tmpfs and jumbo frames fill it until the
+                 kernel returns ENOSPC from write(2). The failed port must stop
+                 only itself with exit_reason=error, report the write failure
+                 in meta/stats/log, keep the complete packets it captured before
+                 the failure (a truncated final block is tolerated and reported,
+                 never hidden), release XDP/promisc, and leave no partial file;
+                 the other port must keep capturing before and after the
+                 failure and keep complete pcapng/meta/stats. The aggregate is
+                 exit 5 / failed=1. A test-only LD_PRELOAD fixture releases a
+                 test-owned filler file after observing the real ENOSPC, so the
+                 terminal metadata (a sibling of the output file) can still be
+                 written on the same tmpfs; it never fakes the errno and never
+                 touches product data.
   ring-budget-start
                  the accepted aggregate ring configurations really start and
                  report their capacities: 128MB+64MB and 3 x 64MB. Process
-                 RSS is sampled after startup against the 512 MiB hard limit.
+                 RSS is sampled over a short startup window against the 512 MiB
+                 hard limit; a peak at or above 85% is printed and recorded as
+                 a near-limit warning. The hard assertion remains peak <
+                 512 MiB. The scenario runs with both the debug (stage3-multi)
+                 and release (stage3-resource) binaries and records the build.
   rss-sustained  P2 #11 (issue #11): 128MB+64MB and 3 x 64MB start and keep
                  receiving sustained traffic for several seconds while the
                  process RSS is sampled. The peak, the 512 MiB headroom and
                  the percentage of the hard limit are reported; a peak at or
-                 above 90% is flagged explicitly (not hidden, not relaxed).
+                 above 85% is flagged explicitly (not hidden, not relaxed).
                  The hard assertion remains peak < 512 MiB.
   rss-aggregate  a test-only LD_PRELOAD fixture makes the process resident set
                  exceed 512 MiB; the aggregate guard must stop all ports with
@@ -87,7 +107,7 @@ import traceback
 
 import stage1_e2e as stage1
 import xdp_e2e as base
-from pcapng import parse_pcapng
+from pcapng import parse_pcapng, parse_pcapng_prefix
 from xdp_e2e import (
     NET_HELPER,
     Failure,
@@ -125,15 +145,27 @@ WRITE_FAILURE_B_FRAMES = 12
 WRITE_FAILURE_TMPFS_SIZE = "3m"
 WRITE_FAILURE_FILL_BLOCK = 64 * 1024
 
+# P2 #10 (issue #10), pcapng half: one port's output pcapng is on a 4 MiB
+# tmpfs. A test-owned filler reserves part of it; jumbo frames fill the rest
+# until the kernel returns ENOSPC. The fixture pcapng_enospc.c then unlinks the
+# filler so the terminal meta (a sibling of the output) can still be written.
+PCAPNG_FAILURE_TMPFS_SIZE = "4m"
+PCAPNG_FAILURE_FILLER_BYTES = 1 * 1024 * 1024
+PCAPNG_FAILURE_A_FRAMES = 20
+PCAPNG_FAILURE_A_EXTRA_FRAMES = 10
+PCAPNG_FAILURE_B_FRAMES = 12000
+PCAPNG_FAILURE_B_FRAME_LEN = 9000
+
 # P2 #11 (issue #11): sustained traffic for several seconds while the process
-# RSS is sampled. The aggregate hard limit stays 512 MiB; >= 90% is reported
+# RSS is sampled. The aggregate hard limit stays 512 MiB; >= 85% is reported
 # as a warning and in results.json, never silently dropped.
 RSS_SUSTAINED_FRAMES = 8000
 RSS_SUSTAINED_INTERVAL_SECONDS = 0.001
 RSS_SUSTAINED_MIN_SECONDS = 5.0
 RSS_SUSTAINED_FRAME_LEN = 512
-RSS_NEAR_LIMIT_RATIO = 0.90
+RSS_NEAR_LIMIT_RATIO = 0.85
 RSS_SAMPLE_INTERVAL_SECONDS = 0.05
+RSS_STARTUP_WINDOW_SECONDS = 1.0
 
 
 class Context:
@@ -142,6 +174,7 @@ class Context:
         self.probe_style = "subcommand"
         self.artifacts = os.path.abspath(args.artifacts)
         self.os_label = args.os_label
+        self.build_label = args.build_label
         self.suffix = "{:04x}".format(os.getpid() & 0xFFFF)
         self.slow_write = (
             os.path.abspath(args.slow_write) if args.slow_write else None
@@ -151,6 +184,9 @@ class Context:
         )
         self.cpu_preload = (
             os.path.abspath(args.cpu_preload) if args.cpu_preload else None
+        )
+        self.pcapng_enospc = (
+            os.path.abspath(args.pcapng_enospc) if args.pcapng_enospc else None
         )
 
     def art(self, name):
@@ -586,6 +622,55 @@ def assert_aggregate(log, ports, started, failed, exit_code, ring_total,
 # ---------------------------------------------------------------------------
 
 
+def sample_rss_peak(pid, window_seconds, interval_seconds=RSS_SAMPLE_INTERVAL_SECONDS):
+    """Sample VmRSS over a measurement window and return (peak, samples).
+
+    The ring is mapped before the startup line, but pages become resident as
+    the map is touched. A short window is more representative than one sample;
+    it is a measurement window, not a synchronization primitive.
+    """
+    peak = None
+    samples = 0
+    deadline = time.monotonic() + window_seconds
+    while True:
+        rss = stage1.process_rss_mib(pid)
+        if rss is not None:
+            peak = rss if peak is None else max(peak, rss)
+            samples += 1
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(interval_seconds)
+    return peak, samples
+
+
+def rss_report(context, tag, rings, peak, samples, window_seconds):
+    ratio_percent = peak / MEMORY_LIMIT_MIB * 100.0
+    headroom_mib = MEMORY_LIMIT_MIB - peak
+    near_limit = peak >= MEMORY_LIMIT_MIB * RSS_NEAR_LIMIT_RATIO
+    message = (
+        "[RSS] {} build={} rings={} startup={:.1f}s samples={} peak={:.1f}MiB "
+        "({:.1f}% of {}MiB) headroom={:.1f}MiB".format(
+            tag, context.build_label or "unknown", rings, window_seconds,
+            samples, peak, ratio_percent, MEMORY_LIMIT_MIB, headroom_mib))
+    if near_limit:
+        message += (
+            " [WARN] peak is at or above {}% of the hard limit; report to "
+            "PM/audit, do not treat as healthy headroom".format(
+                int(RSS_NEAR_LIMIT_RATIO * 100)))
+    print(message, flush=True)
+    return {
+        "binary": context.build_label or "unknown",
+        "rings": rings,
+        "window_seconds": round(window_seconds, 2),
+        "samples": samples,
+        "peak_mib": round(peak, 2),
+        "memory_limit_mib": MEMORY_LIMIT_MIB,
+        "headroom_mib": round(headroom_mib, 2),
+        "ratio_percent": round(ratio_percent, 2),
+        "near_limit_warning": near_limit,
+    }
+
+
 def run_multi_case(context, tag, counts, rings, check_rss=True):
     topologies = []
     capture = None
@@ -649,18 +734,19 @@ def run_multi_case(context, tag, counts, rings, check_rss=True):
             check(modes[topology.host_if] in ("native", "generic"),
                   "{} reported an unknown XDP mode".format(topology.host_if))
 
-        rss_mib = None
+        rss = None
         if check_rss:
-            # Measurement window: the ring is mapped before the startup line,
-            # so one second later the resident set is representative.
-            time.sleep(1.0)
-            rss_mib = stage1.process_rss_mib(capture.pid)
-            check(rss_mib is not None,
+            peak, samples = sample_rss_peak(
+                capture.pid, RSS_STARTUP_WINDOW_SECONDS)
+            check(peak is not None,
                   "VmRSS is unavailable for pid {}".format(capture.pid))
-            check(rss_mib < MEMORY_LIMIT_MIB,
+            check(peak < MEMORY_LIMIT_MIB,
                   "aggregate startup RSS {:.1f} MiB exceeds the {} MiB hard "
                   "limit with rings {}".format(
-                      rss_mib, MEMORY_LIMIT_MIB, rings))
+                      peak, MEMORY_LIMIT_MIB, rings))
+            rss = rss_report(
+                context, tag, rings, peak, samples,
+                RSS_STARTUP_WINDOW_SECONDS)
 
         send_frame_dirs(context, topologies, frame_dirs, tag)
         for index, topology in enumerate(topologies):
@@ -704,7 +790,7 @@ def run_multi_case(context, tag, counts, rings, check_rss=True):
             "ports": len(counts),
             "rings": rings,
             "ring_total": ring_total,
-            "startup_rss_mib": rss_mib,
+            "startup_rss": rss,
             "ports_detail": details,
         }
     finally:
@@ -1164,6 +1250,10 @@ def _write_failure_isolation_case(context):
         check(os.path.isfile(snapshot_b)
               and os.path.getsize(snapshot_b) > 0,
               "the failing port's stats journal snapshot is missing")
+        # A failed port must not leave its XDP program or promisc flag behind
+        # (audit P2-4 follow-up). Check while the veth pair still exists.
+        stage1.assert_clean_interface(topology_b, "stats-write-failure")
+        stage1.assert_clean_interface(topology_a, "stats-write-failure")
         return {
             "exit": code,
             "failing_iface": topology_b.host_if,
@@ -1182,6 +1272,273 @@ def _write_failure_isolation_case(context):
         topology_b.destroy()
 
 
+def _pcapng_write_isolation_case(context):
+    """P2 #10: one port's output pcapng hits ENOSPC; the other keeps capturing.
+
+    Port B's output pcapng lives on a real 4 MiB tmpfs. A test-owned filler
+    file occupies 1 MiB of it; 9000-byte frames fill the rest until the kernel
+    returns ENOSPC from write(2). The test-only pcapng_enospc.so fixture waits
+    for that real errno on the pcapng fd and then releases the filler, so the
+    terminal metadata (a sibling of the output on the same tmpfs) can still be
+    written. The fixture never fakes the failure and never touches captured
+    bytes.
+
+    Assertions:
+      - B stops alone: exit_reason=error, meta/stats error names the pcapng
+        write failure, process stays alive for A.
+      - B keeps the complete frames it captured before the failure (a cut-off
+        final block is reported, not hidden), publishes the pcapng, leaves no
+        partial file, and releases XDP/promisc.
+      - A keeps capturing after B failed and its pcapng/meta/stats are complete.
+      - The aggregate is exit 5 / ports=2 / started=2 / failed=1.
+    """
+    check(context.pcapng_enospc is not None,
+          "pcapng-write-isolation requires --pcapng-enospc "
+          "(built from tests/e2e/pcapng_enospc.c)")
+    check(os.path.isfile(context.pcapng_enospc),
+          "pcapng ENOSPC fixture is missing: {}".format(context.pcapng_enospc))
+
+    topology_a = PortTopology(context, "qa", 0)
+    topology_b = PortTopology(context, "qb", 1)
+    capture = None
+    mounted = False
+    outdir = context.art("failure-pcapng-tmpfs")
+    try:
+        topology_a.create()
+        topology_b.create()
+        mount_tmpfs(outdir, PCAPNG_FAILURE_TMPFS_SIZE)
+        mounted = True
+
+        filler = os.path.join(outdir, "filler.bin")
+        write_bytes(filler, b"\0" * PCAPNG_FAILURE_FILLER_BYTES)
+        check(os.path.getsize(filler) == PCAPNG_FAILURE_FILLER_BYTES,
+              "the tmpfs filler is {} bytes, expected {}".format(
+                  os.path.getsize(filler), PCAPNG_FAILURE_FILLER_BYTES))
+        status = os.statvfs(outdir)
+        free_before = status.f_bavail * status.f_frsize
+        check(free_before >= 2 * 1024 * 1024,
+              "the {} tmpfs has only {} bytes free after the filler".format(
+                  PCAPNG_FAILURE_TMPFS_SIZE, free_before))
+
+        output_a = context.art("failure-pcapng-a.pcapng")
+        stats_a = context.art("failure-pcapng-a.stats.jsonl")
+        output_b = os.path.join(outdir, "failure-pcapng-b.pcapng")
+        stats_b = context.art("failure-pcapng-b.stats.jsonl")
+        ports = [
+            base_port(topology_a, output_a, stats_a),
+            base_port(topology_b, output_b, stats_b),
+        ]
+        config_path = write_multi_config(
+            context, "failure-pcapng.toml", ports,
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+        )
+        env = os.environ.copy()
+        env["LD_PRELOAD"] = context.pcapng_enospc
+        env["NSMBIT_ENOSPC_TARGET"] = os.path.basename(output_b)
+        env["NSMBIT_ENOSPC_FREER"] = filler
+        capture = base.CaptureProcess(
+            context, ["--config", config_path],
+            context.art("failure-pcapng.log"), env=env,
+        )
+        startups = wait_for_startups(
+            capture, [topology_a.host_if, topology_b.host_if])
+        modes = {
+            topology_a.host_if: startups[topology_a.host_if].get("mode"),
+            topology_b.host_if: startups[topology_b.host_if].get("mode"),
+        }
+
+        frames_a = [
+            udp_frame(topology_a, 0, seq)
+            for seq in range(PCAPNG_FAILURE_A_FRAMES)
+        ]
+        dir_a = write_frame_dir(
+            context, "failure-pcapng-a.frames", frames_a)
+        send_frame_dirs(
+            context, [topology_a], [dir_a], "failure-pcapng-a")
+        wait_for_port_packets(capture, topology_a.host_if,
+                              PCAPNG_FAILURE_A_FRAMES)
+
+        payload = b"NSMPWF" + bytes(
+            (index & 0xFF)
+            for index in range(
+                PCAPNG_FAILURE_B_FRAME_LEN - 14 - len(b"NSMPWF")))
+        frame_b = base.ethernet_frame(
+            topology_b.host_mac, topology_b.ns_mac, CUSTOM_ETHERTYPE,
+            payload)
+        check(len(frame_b) == PCAPNG_FAILURE_B_FRAME_LEN,
+              "internal error: pcapng failure frame is {} bytes".format(
+                  len(frame_b)))
+        frame_b_path = context.art("failure-pcapng-b.frame.bin")
+        write_bytes(frame_b_path, frame_b)
+        base.send_raw_burst(
+            context, topology_b, frame_b_path, PCAPNG_FAILURE_B_FRAMES)
+
+        def port_b_finished():
+            if capture.process.poll() is not None:
+                raise Failure(
+                    "the multi-port capture exited with code {} before the "
+                    "failing pcapng port wrote its meta:\n{}".format(
+                        capture.process.returncode, capture.log()))
+            path = meta_path(output_b)
+            if not os.path.isfile(path):
+                return None
+            try:
+                meta = json.loads(base.read_text(path))
+            except (OSError, json.JSONDecodeError):
+                return None
+            if meta.get("status") == "finished":
+                return meta
+            return None
+
+        wait_until(
+            port_b_finished, 60,
+            "port {} to stop after its output pcapng ran out of space".format(
+                topology_b.host_if))
+        check(capture.process.poll() is None,
+              "the pcapng write failure stopped the whole multi-port "
+              "capture:\n{}".format(capture.log()))
+        check(not os.path.exists(filler),
+              "the kernel never returned ENOSPC for {}: the test filler was "
+              "not released".format(output_b))
+
+        # B's pcapng must be published (no partial leak) and hold exactly the
+        # complete frames the product counted before the failed write. A
+        # cut-off final block is tolerated and reported, not hidden.
+        check(os.path.isfile(output_b),
+              "the failing port did not publish its pcapng {}".format(
+                  output_b))
+        check(not partial_paths(output_b),
+              "the failing port left partial pcapng files after ENOSPC: "
+              "{}".format(partial_paths(output_b)))
+        info_b, truncated_b = parse_pcapng_prefix(output_b)
+        check(info_b["has_shb"],
+              "the failing port's pcapng has no section header block")
+        check(info_b["interfaces"]
+              and info_b["interfaces"][0]["link_type"] == 1,
+              "the failing port's pcapng is not an Ethernet pcapng")
+        packets_b = len(info_b["packets"])
+        check(packets_b > 0,
+              "the failing port preserved no complete packets before ENOSPC")
+        check(packets_b < PCAPNG_FAILURE_B_FRAMES,
+              "the failing port captured all {} frames; the tmpfs never ran "
+              "out of space".format(PCAPNG_FAILURE_B_FRAMES))
+        for index, packet in enumerate(info_b["packets"]):
+            check(packet["captured_len"] == PCAPNG_FAILURE_B_FRAME_LEN,
+                  "the failing port's packet {} captured_len is {}".format(
+                      index, packet["captured_len"]))
+            check(packet["data"][:6] == stage1.mac_bytes(topology_b.host_mac),
+                  "the failing port's packet {} has another port's MAC".format(
+                      index))
+            check(packet["data"][12:14] == struct.pack(">H", CUSTOM_ETHERTYPE),
+                  "the failing port's packet {} has another ethertype".format(
+                      index))
+            check(packet["data"][14:20] == b"NSMPWF",
+                  "the failing port's packet {} payload is not this port's".format(
+                      index))
+        if truncated_b:
+            print(
+                "[WARN] pcapng-write-isolation: the failing port's pcapng ends "
+                "with a truncated block after ENOSPC; all {} complete packets "
+                "are preserved".format(packets_b), flush=True)
+
+        meta_b = stage1.assert_final_meta(
+            meta_path(output_b), packets_b, "error", modes[topology_b.host_if],
+            topology_b.host_if, expected_ring_bytes=RING_64,
+            expect_error=True,
+        )
+        error_b = meta_b.get("error") or ""
+        check("failed to write packet" in error_b,
+              "the failing port's meta does not name the pcapng write "
+              "failure: {!r}".format(error_b))
+        check("No space left on device" in error_b
+              or "os error 28" in error_b,
+              "the failing port's meta does not name ENOSPC: {!r}".format(
+                  error_b))
+        events_b = stage1.assert_stats_events(
+            stats_b, meta_b, "error", packets_b,
+            require_stats_event=False, expect_error=True)
+        error_events = [
+            event for event in events_b if event.get("event") == "error"]
+        check(error_events,
+              "the failing port's stats journal has no error event")
+        check("failed to write packet" in (error_events[0].get("message") or ""),
+              "the failing port's stats error does not name the pcapng write "
+              "failure: {!r}".format(error_events[0].get("message")))
+
+        # A must still be capturing after B failed: send more frames and
+        # require its packet counter to advance to the full total.
+        frames_a_extra = [
+            udp_frame(topology_a, 0, PCAPNG_FAILURE_A_FRAMES + seq)
+            for seq in range(PCAPNG_FAILURE_A_EXTRA_FRAMES)
+        ]
+        dir_a_extra = write_frame_dir(
+            context, "failure-pcapng-a-extra.frames", frames_a_extra)
+        send_frame_dirs(
+            context, [topology_a], [dir_a_extra], "failure-pcapng-a-extra")
+        total_a = PCAPNG_FAILURE_A_FRAMES + PCAPNG_FAILURE_A_EXTRA_FRAMES
+        wait_for_port_packets(capture, topology_a.host_if, total_a)
+
+        capture.send_signal(signal.SIGTERM)
+        code = capture.wait(90)
+        log = capture.log()
+        check(code == 5,
+              "the multi-port capture exited {}, expected 5 after one port's "
+              "pcapng write failed:\n{}".format(code, log))
+        check("error: capture port {}".format(topology_b.host_if) in log,
+              "the pcapng write failure does not name the failing port:\n{}".format(
+                  log))
+        check("failed to write packet to {}".format(output_b) in log,
+              "the pcapng write failure does not name the output file:\n{}".format(
+                  log))
+        check("No space left on device" in log or "os error 28" in log,
+              "the log does not name ENOSPC:\n{}".format(log))
+        check("pcapng_enospc: kernel returned ENOSPC" in log,
+              "the fixture did not observe a real kernel ENOSPC:\n{}".format(
+                  log))
+        assert_aggregate(log, 2, 2, 1, 5, 2 * RING_64)
+
+        # The failed port must not leave XDP attached or promisc enabled.
+        stage1.assert_clean_interface(
+            topology_b, "pcapng-write-failure")
+        stage1.assert_clean_interface(
+            topology_a, "pcapng-write-failure")
+
+        # The healthy port keeps all of its data and no file is deleted.
+        meta_a = assert_port_output(
+            topology_a, output_a, stats_a, modes[topology_a.host_if],
+            total_a, RING_64, 0)
+        for required in (output_a, meta_path(output_a), stats_a):
+            check(os.path.isfile(required),
+                  "the healthy port's file {} was deleted".format(required))
+
+        # Preserve the failing port's evidence before the tmpfs is unmounted.
+        snapshot_pcapng = context.art("failure-pcapng-b.snapshot.pcapng")
+        snapshot_meta = context.art("failure-pcapng-b.snapshot.meta.json")
+        stage1.copy_private(output_b, snapshot_pcapng)
+        stage1.copy_private(meta_path(output_b), snapshot_meta)
+        return {
+            "exit": code,
+            "failing_iface": topology_b.host_if,
+            "failing_exit_reason": meta_b.get("exit_reason"),
+            "failing_packets": packets_b,
+            "failing_pcapng": output_b,
+            "failing_truncated_tail": truncated_b,
+            "failing_partial_files": 0,
+            "healthy_iface": meta_a.get("interface"),
+            "healthy_packets": total_a,
+            "tmpfs_size": PCAPNG_FAILURE_TMPFS_SIZE,
+            "filler_bytes": PCAPNG_FAILURE_FILLER_BYTES,
+            "write_failure": "tmpfs filled to ENOSPC",
+        }
+    finally:
+        if capture is not None:
+            capture.stop()
+        if mounted:
+            base.run_quiet(["umount", "-l", outdir])
+        topology_a.destroy()
+        topology_b.destroy()
+
+
 def scenario_ring_budget_start(context):
     two = run_multi_case(
         context, "rb2", counts=[1, 1], rings=[RING_128, RING_64])
@@ -1194,7 +1551,15 @@ def scenario_ring_budget_start(context):
     check(three["ring_total"] == MULTI_RING_BUDGET,
           "3x64MB total is {}, expected {}".format(
               three["ring_total"], MULTI_RING_BUDGET))
-    return {"two_ports": two, "three_ports": three}
+    near_limit = (
+        two["startup_rss"]["near_limit_warning"]
+        or three["startup_rss"]["near_limit_warning"])
+    return {
+        "build": context.build_label or "unknown",
+        "two_ports": two,
+        "three_ports": three,
+        "near_limit": near_limit,
+    }
 
 
 def start_raw_senders(context, topologies, frame_paths, count, interval, tag):
@@ -1238,7 +1603,7 @@ def run_sustained_rss_case(context, tag, rings):
     The aggregate ring is fixed at 192 MiB by the config matrix (128+64 or
     3x64). Each port sends 8000 frames over ~8 s. RSS is sampled every 50 ms
     for the whole send window; the peak, headroom and percentage of the
-    512 MiB hard limit are reported. >= 90% is an explicit warning in the log
+    512 MiB hard limit are reported. >= 85% is an explicit warning in the log
     and in results.json, never hidden; the hard assertion stays "< 512 MiB".
     """
     topologies = [
@@ -1737,6 +2102,7 @@ SCENARIOS = {
     "three-port": scenario_three_port,
     "failure-isolation": scenario_failure_isolation,
     "write-failure-isolation": _write_failure_isolation_case,
+    "pcapng-write-isolation": _pcapng_write_isolation_case,
     "ring-budget-start": scenario_ring_budget_start,
     "rss-sustained": scenario_rss_sustained,
     "rss-aggregate": scenario_rss_aggregate,
@@ -1763,7 +2129,14 @@ def build_parser():
     parser.add_argument(
         "--cpu-preload",
         help="test-only CPU pressure LD_PRELOAD (cpu-aggregate)")
+    parser.add_argument(
+        "--pcapng-enospc",
+        help="test-only output ENOSPC fixture LD_PRELOAD "
+             "(pcapng-write-isolation)")
     parser.add_argument("--os-label", default=os.uname().release)
+    parser.add_argument(
+        "--build-label", default="",
+        help="debug/release label recorded in RSS reports")
     return parser
 
 
@@ -1802,6 +2175,7 @@ def main():
 
     summary = {
         "os_label": args.os_label,
+        "build_label": args.build_label,
         "kernel": os.uname().release,
         "nsmbit": context.probe,
         "scenarios": [
