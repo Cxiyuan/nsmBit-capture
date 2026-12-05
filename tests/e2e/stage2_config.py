@@ -573,8 +573,8 @@ def main():
         check_config(
             "no-filter-skips-invalid-file-filter",
             invalid_filter,
+            expected_code=0,
             extra=["--no-filter"],
-            0,
             ok_fields={"filter": "none"},
         )
 

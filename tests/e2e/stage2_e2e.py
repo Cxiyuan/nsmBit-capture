@@ -354,7 +354,15 @@ def scenario_config_compare(context):
 class Flooder:
     def __init__(self, context, topology, index):
         self.log_path = context.art("flood-{}.log".format(index))
-        self.handle = open(self.log_path, "wb")
+        # The test runs under sudo, whose default umask would make this 0644.
+        # Evidence files must stay 0600 (the artifact action rejects wider).
+        descriptor = os.open(
+            self.log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            0o600,
+        )
+        os.fchmod(descriptor, 0o600)
+        self.handle = os.fdopen(descriptor, "wb")
         command = [
             "ip", "netns", "exec", topology.ns,
             context.flood,
