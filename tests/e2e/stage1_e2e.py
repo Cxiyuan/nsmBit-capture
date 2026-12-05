@@ -537,9 +537,10 @@ def assert_terminal_abort_meta(path, message_needle, label, iface):
 def assert_terminal_meta(path, label):
     """Terminal (never running) meta for a shutdown-write failure.
 
-    The exact exit_reason is recorded by the caller: the implementation writes
-    the final meta before `journal.stop`, so the reason names how capture
-    stopped, while the process still exits non-zero for the write failure.
+    The final metadata is written after `journal.stop`, so a failed stop
+    upgrades the exit reason to `error` before the meta is published (issue #9
+    P3-1). Callers still assert the concrete reason and error message for the
+    failure they injected.
     """
     check(os.path.exists(path), "{}: .meta.json is missing".format(label))
     meta = read_json(path)
@@ -2027,7 +2028,9 @@ def scenario_shutdown_failures(context):
       P2-1  a failed `StatsJournal::create()`/`start()` after the running meta
             was published must leave a terminal meta (or none), never running;
       P2-2  a failed `journal.stop()` is a write failure: exit 5, not exit 0
-            with a missing stop event;
+            with a missing stop event; the final `.meta.json` must report
+            `exit_reason: "error"` with the write error instead of keeping the
+            stop reason (`signal`, issue #9 P3-1);
       P2-3  a failed `PcapNgWriter::finish()` keeps the `.partial` pcapng with
             the captured data and names it in the error, exit 5 for I/O.
 
@@ -2254,6 +2257,16 @@ def scenario_shutdown_failures(context):
         stop_meta = assert_terminal_meta(
             meta_path(stop_output), "journal-stop-fail",
         )
+        # Issue #9 P3-1: the final meta is written after journal.stop, so a
+        # failed stop must not leave the pre-stop reason (`signal`) behind.
+        check(stop_meta.get("exit_reason") == "error",
+              "journal stop failure meta exit_reason is {!r}, expected error "
+              "(a failed journal.stop must not be reported as signal)".format(
+                  stop_meta.get("exit_reason")))
+        stop_error = stop_meta.get("error") or ""
+        check("cannot append to stats event file" in stop_error,
+              "journal stop failure meta error does not name the failed write: "
+              "{!r}".format(stop_error))
         check(stop_meta.get("xdp_mode") in ("native", "generic"),
               "journal stop failure meta xdp_mode is {!r}".format(
                   stop_meta.get("xdp_mode")))

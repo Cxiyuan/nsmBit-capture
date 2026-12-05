@@ -1,0 +1,156 @@
+name: Stage 2
+
+on:
+  pull_request:
+    branches-ignore:
+      - engine-zeek
+      - engine-suricata
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage2-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  stage2-config-cli:
+    name: stage2-config-cli (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Runs as the unprivileged runner user. Every case uses --check-config
+      # only: no XDP, no interface lookup, no root and no capture artefacts.
+      # The non-writable-directory cases require a non-root user.
+      - name: Run config file, CLI override and --check-config matrix
+        run: |
+          set -o pipefail
+          umask 077
+          python3 tests/e2e/stage2_config.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --example "$PWD/nsmbit.toml.example" 2>&1 | tee stage2-config-cli.log
+
+      - name: Upload config CLI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage2-config-cli
+          path: |
+            artifacts/
+            stage2-config-cli.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  stage2-config-e2e:
+    name: stage2-config-e2e (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Same 300 datagrams, once from flags and once from an equivalent TOML
+      # file: packet count, payload bytes, order, lengths, meta and stats must
+      # match. Stage-1's own 13 scenarios keep running in the Stage 1 workflow;
+      # this job adds the config-mode equivalence proof without weakening them.
+      - name: Run config-mode vs command-line veth capture comparison
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage2_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario config-compare \
+            --os-label "${{ matrix.os }}" 2>&1 | tee "stage2-config-e2e-${{ matrix.os }}.log"
+
+      - name: Upload config e2e evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage2-config-e2e-${{ matrix.os }}
+          artifacts-dir: artifacts
+          log-file: stage2-config-e2e-${{ matrix.os }}.log
+          artifact-path: |
+            artifacts/
+            stage2-config-e2e-${{ matrix.os }}.log
+
+  stage2-overload:
+    name: stage2-overload (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsmbit
+        run: cargo build --locked --bin nsmbit
+
+      # Test-only helper: sustained small-frame flood so the ring buffer stays
+      # under load while signals, --duration and the stats interval are checked.
+      - name: Build the overload frame flooder
+        run: |
+          set -euo pipefail
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/raw_flood" tests/e2e/raw_flood.c
+
+      # P2-4 (issue #10): signal and duration response must not be starved by
+      # a continuously non-empty ring buffer; periodic stats must keep flowing.
+      - name: Run sustained-load signal and duration tests
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/stage2_e2e.py \
+            --nsmbit "$PWD/target/debug/nsmbit" \
+            --artifacts "$PWD/artifacts" \
+            --scenario overload \
+            --flood "$RUNNER_TEMP/raw_flood" \
+            --os-label "ubuntu-24.04-overload" 2>&1 | tee stage2-overload.log
+
+      - name: Upload overload evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: stage2-overload
+          artifacts-dir: artifacts
+          log-file: stage2-overload.log
+          artifact-path: |
+            artifacts/
+            stage2-overload.log
