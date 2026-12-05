@@ -136,13 +136,7 @@ impl StatsJournal {
         exit_reason: &str,
         shutdown_drops: u64,
     ) -> Result<(), ProbeError> {
-        self.stop_with_veth(
-            stats,
-            duration_seconds,
-            exit_reason,
-            shutdown_drops,
-            None,
-        )
+        self.stop_with_veth(stats, duration_seconds, exit_reason, shutdown_drops, None)
     }
 
     /// Final `stop` event with the process-wide veth snapshot (stage 4).

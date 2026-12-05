@@ -161,9 +161,7 @@ impl EngineState {
             latency_count: AtomicU64::new(0),
             latency_sum_ns: AtomicU64::new(0),
             latency_max_ns: AtomicU64::new(0),
-            latency_hist: (0..LATENCY_BUCKETS)
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+            latency_hist: (0..LATENCY_BUCKETS).map(|_| AtomicU64::new(0)).collect(),
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
         }
@@ -395,7 +393,7 @@ impl VethHandle {
             "enabled": true,
             "mode": if self.filter.is_some() { "symmetric" } else { "all" },
             "archive_filter": self.archive.as_str(),
-            "filter": self.filter.as_ref().map(SymFilter::to_json),
+            "filter": self.filter.as_ref().map(|filter| filter.to_json()),
             "counters": self.counters.snapshot(),
             "engines": self
                 .engines
@@ -484,7 +482,7 @@ impl VethRuntime {
             "mode": if self.filter.is_some() { "symmetric" } else { "all" },
             "archive_filter": self.archive.as_str(),
             "queue_depth": self.queue_depth,
-            "filter": self.filter.as_ref().map(SymFilter::to_json),
+            "filter": self.filter.as_ref().map(|filter| filter.to_json()),
             "counters": self.counters.snapshot(),
             "engines": engines_json,
             "failed": failed,
@@ -493,7 +491,11 @@ impl VethRuntime {
             "veth_complete mode={} archive_filter={} queue_depth={} evaluated={} passed={} \
              filtered={} non_ip={} non_ip_dropped={} parse_failure={} parse_failure_dropped={} \
              truncated_headers={} no_ports={} shutdown_skipped={} engines={} failed={}",
-            if self.filter.is_some() { "symmetric" } else { "all" },
+            if self.filter.is_some() {
+                "symmetric"
+            } else {
+                "all"
+            },
             self.archive.as_str(),
             self.queue_depth,
             self.counters.evaluated.load(Ordering::Relaxed),
@@ -512,7 +514,11 @@ impl VethRuntime {
         VethReport {
             value,
             failed,
-            lines: self.engines.iter().map(|engine| engine.state.line()).collect(),
+            lines: self
+                .engines
+                .iter()
+                .map(|engine| engine.state.line())
+                .collect(),
             summary,
             non_ip_dropped: self.counters.non_ip_dropped.load(Ordering::Relaxed),
             parse_failure_dropped: self.counters.parse_failure_dropped.load(Ordering::Relaxed),
@@ -582,10 +588,7 @@ impl VethReport {
 /// Per-engine failures are isolated: the engine is marked failed with a clear
 /// message, the other engine and the pcapng path keep running. The returned
 /// report (after `VethRuntime::shutdown`) exposes every failure.
-pub fn start(
-    plan: Option<&VethPlan>,
-    snaplen: u32,
-) -> (Option<VethRuntime>, Option<VethHandle>) {
+pub fn start(plan: Option<&VethPlan>, snaplen: u32) -> (Option<VethRuntime>, Option<VethHandle>) {
     let Some(plan) = plan else {
         return (None, None);
     };
@@ -647,7 +650,10 @@ pub fn start(
                             engine.name, engine.iface, plan.queue_depth
                         );
                         drop(sender);
-                        handles.push(EngineHandle { sender: None, state: Arc::clone(&state) });
+                        handles.push(EngineHandle {
+                            sender: None,
+                            state: Arc::clone(&state),
+                        });
                         runtimes.push(EngineRuntime { state, join: None });
                     }
                 }
@@ -719,12 +725,12 @@ fn prepare_engine(
     if mtu < required_mtu {
         let recommended = if snaplen >= 9000 { 9000 } else { required_mtu };
         let hint = if snaplen >= 9000 {
-            format!("for 9000-byte jumbo frames set `ip link set dev {} mtu 9000`", engine.iface)
-        } else {
             format!(
-                "set `ip link set dev {} mtu {recommended}`",
+                "for 9000-byte jumbo frames set `ip link set dev {} mtu 9000`",
                 engine.iface
             )
+        } else {
+            format!("set `ip link set dev {} mtu {recommended}`", engine.iface)
         };
         let message = format!(
             "veth {} MTU {} cannot carry snaplen {} (needs at least {} for Ethernet + QinQ \
@@ -768,8 +774,12 @@ fn prepare_engine(
         );
     }
 
-    let fd = open_packet_socket(ifindex)
-        .map_err(|error| format!("cannot open an AF_PACKET socket on {}: {error}", engine.iface))?;
+    let fd = open_packet_socket(ifindex).map_err(|error| {
+        format!(
+            "cannot open an AF_PACKET socket on {}: {error}",
+            engine.iface
+        )
+    })?;
     Ok((fd, ifindex, mtu))
 }
 
@@ -899,9 +909,7 @@ fn discard_queue(receiver: &Receiver<Frame>, state: &EngineState) {
     loop {
         match receiver.try_recv() {
             Ok(_) => {
-                state
-                    .shutdown_queue_dropped
-                    .fetch_add(1, Ordering::Relaxed);
+                state.shutdown_queue_dropped.fetch_add(1, Ordering::Relaxed);
             }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
         }
@@ -1002,10 +1010,7 @@ fn transmit(
             return SendStatus::Dropped;
         }
 
-        if code == Some(libc::ENETDOWN)
-            || code == Some(libc::ENODEV)
-            || code == Some(libc::ENXIO)
-        {
+        if code == Some(libc::ENETDOWN) || code == Some(libc::ENODEV) || code == Some(libc::ENXIO) {
             state.fail(format!(
                 "veth send failed ({error}); the interface may have been removed; disabling this \
                  engine path"

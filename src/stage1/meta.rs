@@ -72,16 +72,7 @@ impl SessionInfo {
         elapsed: Duration,
         veth: Option<&Value>,
     ) -> Result<(), ProbeError> {
-        self.write(&self.render(
-            stats,
-            start,
-            None,
-            elapsed.as_secs(),
-            None,
-            None,
-            0,
-            veth,
-        ))
+        self.write(&self.render(stats, start, None, elapsed.as_secs(), None, None, 0, veth))
     }
 
     /// Final metadata without a shutdown backlog count (schema-v1 callers).
@@ -110,15 +101,7 @@ impl SessionInfo {
         error: Option<&str>,
         shutdown_drops: u64,
     ) -> Result<(), ProbeError> {
-        self.write_final_with_veth(
-            stats,
-            start,
-            end,
-            exit_reason,
-            error,
-            shutdown_drops,
-            None,
-        )
+        self.write_final_with_veth(stats, start, end, exit_reason, error, shutdown_drops, None)
     }
 
     /// Final metadata with the process-wide veth snapshot (stage 4).

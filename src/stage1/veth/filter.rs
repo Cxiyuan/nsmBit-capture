@@ -215,10 +215,9 @@ impl SymFilter {
 
         let l3_configured = !self.nets.is_empty();
         if l3_configured
-            && !self
-                .nets
-                .iter()
-                .any(|(base, prefix)| net_contains(*base, *prefix, packet.src) || net_contains(*base, *prefix, packet.dst))
+            && !self.nets.iter().any(|(base, prefix)| {
+                net_contains(*base, *prefix, packet.src) || net_contains(*base, *prefix, packet.dst)
+            })
         {
             return Decision {
                 send: false,
@@ -441,13 +440,12 @@ fn parse_ipv6(frame: &[u8], start: usize) -> Option<IpPacket> {
         }
     }
 
-    let ports = if matches!(next_header, IPPROTO_TCP | IPPROTO_UDP)
-        && (!fragment_seen || fragment_first)
-    {
-        read_ports(frame, offset, next_header)
-    } else {
-        None
-    };
+    let ports =
+        if matches!(next_header, IPPROTO_TCP | IPPROTO_UDP) && (!fragment_seen || fragment_first) {
+            read_ports(frame, offset, next_header)
+        } else {
+            None
+        };
 
     Some(IpPacket {
         src,

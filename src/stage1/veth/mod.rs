@@ -48,7 +48,7 @@ use crate::net;
 use super::config::FileConfig;
 use filter::{ArchiveMode, SymFilter};
 
-pub use delivery::{VethHandle, VethReport, VethRuntime, start};
+pub use delivery::{start, VethHandle, VethReport, VethRuntime};
 
 /// Default bounded queue depth per engine, in frames.
 pub const DEFAULT_QUEUE_DEPTH: usize = 4096;
@@ -273,7 +273,10 @@ impl VethPlan {
 }
 
 fn parse_policy(raw: &Option<String>, key: &str) -> Result<bool, ProbeError> {
-    match raw.as_deref().map(|value| value.trim().to_ascii_lowercase()) {
+    match raw
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
         None => Ok(false),
         Some(value) if value == "drop" => Ok(false),
         Some(value) if value == "pass" => Ok(true),

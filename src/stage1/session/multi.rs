@@ -214,9 +214,7 @@ pub(super) fn run(
     // Every port worker has finished, so the queues are final. Drop the
     // process-wide handle first, then let the sender threads drain and stop.
     drop(veth_handle.take());
-    let veth_report = veth_runtime
-        .take()
-        .map(veth::VethRuntime::shutdown);
+    let veth_report = veth_runtime.take().map(veth::VethRuntime::shutdown);
     let veth_failed = veth_report.as_ref().is_some_and(|report| report.failed());
     if let Some(report) = &veth_report {
         report.print();

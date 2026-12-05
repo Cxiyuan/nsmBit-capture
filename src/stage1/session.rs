@@ -598,12 +598,9 @@ fn run_session(
     let mut stats = CaptureStats::default();
     let veth_start = veth.as_ref().map(VethHandle::snapshot);
 
-    if let Err(error) = info.write_running_with_veth(
-        &stats,
-        start_wall,
-        Duration::ZERO,
-        veth_start.as_ref(),
-    ) {
+    if let Err(error) =
+        info.write_running_with_veth(&stats, start_wall, Duration::ZERO, veth_start.as_ref())
+    {
         abort_setup(Some(writer), &mut backend);
         return Err(error);
     }
