@@ -3,6 +3,8 @@
 // the single source of truth; a missing or malformed define fails the build.
 include!(concat!(env!("OUT_DIR"), "/ebpf_constants.rs"));
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 pub const MIN_SNAPLEN: u32 = 64;
 
 // Compile-time sanity checks on the generated values.
@@ -17,6 +19,145 @@ const _: () = {
 
 /// `bpf_xdp_load_bytes()` was added in Linux 5.18.
 pub const MIN_XDP_LOAD_BYTES_KERNEL: (u32, u32) = (5, 18);
+
+/// Stage-4 XDP filter mode written to the `filter_config` map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XdpFilterMode {
+    /// No veth delivery: copy every frame, do not parse, do not count.
+    #[default]
+    Disabled,
+    /// `[veth] filter = "all"`: every frame matches.
+    All,
+    /// `[veth.symmetric]`: parse and evaluate the symmetric rule.
+    Symmetric,
+}
+
+impl XdpFilterMode {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Disabled => FILTER_MODE_DISABLED,
+            Self::All => FILTER_MODE_ALL,
+            Self::Symmetric => FILTER_MODE_SYMMETRIC,
+        }
+    }
+}
+
+/// Userspace description of the filter compiled into the XDP program.
+///
+/// Populated from `[veth]`/`[veth.symmetric]`; the LPM tries, port/protocol
+/// bitmaps and mode/flags are written before the program is attached.
+#[derive(Clone, Debug, Default)]
+pub struct XdpFilterConfig {
+    pub mode: XdpFilterMode,
+    pub archive_all: bool,
+    pub nets_v4: Vec<(Ipv4Addr, u8)>,
+    pub nets_v6: Vec<(Ipv6Addr, u8)>,
+    pub ports: Vec<u16>,
+    pub protos: Vec<u8>,
+    pub non_ip_pass: bool,
+    pub parse_failure_pass: bool,
+}
+
+impl XdpFilterConfig {
+    /// The stage-0/1/2/3 capture path: copy every frame, no XDP filtering.
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// The exact `{ mode, flags }` value stored in `filter_config`.
+    pub fn value(&self) -> XdpFilterValue {
+        let mut flags = 0u32;
+        if self.archive_all {
+            flags |= CFG_ARCHIVE_ALL;
+        }
+        if !self.nets_v4.is_empty() {
+            flags |= CFG_NETS_V4;
+        }
+        if !self.nets_v6.is_empty() {
+            flags |= CFG_NETS_V6;
+        }
+        if !self.ports.is_empty() {
+            flags |= CFG_PORTS;
+        }
+        if !self.protos.is_empty() {
+            flags |= CFG_PROTOS;
+        }
+        if self.non_ip_pass {
+            flags |= CFG_NON_IP_PASS;
+        }
+        if self.parse_failure_pass {
+            flags |= CFG_PARSE_FAILURE_PASS;
+        }
+        XdpFilterValue {
+            mode: self.mode.as_u32(),
+            flags,
+        }
+    }
+}
+
+/// Value layout of the `filter_config` BPF map.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XdpFilterValue {
+    pub mode: u32,
+    pub flags: u32,
+}
+
+// SAFETY: `XdpFilterValue` is a plain C-layout value with no padding and no
+// pointers; it is copied verbatim into a BPF array value slot.
+unsafe impl aya::Pod for XdpFilterValue {}
+
+/// IPv6 LPM-trie key data (`aya::maps::lpm_trie::Key<XdpIpv6Addr>`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XdpIpv6Addr(pub [u8; 16]);
+
+// SAFETY: plain 16-byte array used as an LPM key; no padding or pointers.
+unsafe impl aya::Pod for XdpIpv6Addr {}
+
+/// Per-CPU XDP counters, summed across CPUs by the backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureCounters {
+    pub evaluated: u64,
+    pub passed: u64,
+    pub filtered: u64,
+    pub non_ip: u64,
+    pub non_ip_dropped: u64,
+    pub parse_failure: u64,
+    pub parse_failure_dropped: u64,
+    pub no_ports: u64,
+    pub truncated_headers: u64,
+}
+
+impl CaptureCounters {
+    /// Counter delta since a previous snapshot (counters only increase).
+    pub fn delta_from(self, previous: Self) -> Self {
+        Self {
+            evaluated: self.evaluated.saturating_sub(previous.evaluated),
+            passed: self.passed.saturating_sub(previous.passed),
+            filtered: self.filtered.saturating_sub(previous.filtered),
+            non_ip: self.non_ip.saturating_sub(previous.non_ip),
+            non_ip_dropped: self
+                .non_ip_dropped
+                .saturating_sub(previous.non_ip_dropped),
+            parse_failure: self
+                .parse_failure
+                .saturating_sub(previous.parse_failure),
+            parse_failure_dropped: self
+                .parse_failure_dropped
+                .saturating_sub(previous.parse_failure_dropped),
+            no_ports: self.no_ports.saturating_sub(previous.no_ports),
+            truncated_headers: self
+                .truncated_headers
+                .saturating_sub(previous.truncated_headers),
+        }
+    }
+
+    /// Frames excluded from a `archive_filter = "veth"` archive.
+    pub fn archive_filtered(self) -> u64 {
+        self.evaluated.saturating_sub(self.passed)
+    }
+}
 
 /// Actual XDP attach mode. Never report generic as native: the value is taken
 /// from the attach call that succeeded.
@@ -44,6 +185,9 @@ pub struct Record<'a> {
     pub ts_ns: u64,
     pub cap_len: u32,
     pub orig_len: u32,
+    /// Stage-4 ring flags (match bit + category) packed in the high byte of
+    /// `orig_len`; zero for captures without `[veth]`.
+    pub flags: u32,
     pub payload: &'a [u8],
 }
 
@@ -51,6 +195,10 @@ pub struct Record<'a> {
 ///
 /// Returns `None` for truncated or inconsistent records. The caller counts
 /// those separately instead of writing a corrupt pcapng packet.
+///
+/// The record header is still 16 bytes. Stage-4 match flags use the high byte
+/// of `orig_len` (bits 24..31), so the frozen stage-0/1/2/3 layout is
+/// unchanged; `ORIG_LEN_MASK` keeps the real frame length.
 pub fn parse_record(data: &[u8]) -> Option<Record<'_>> {
     if data.len() < RECORD_HEADER_LEN {
         return None;
@@ -58,7 +206,9 @@ pub fn parse_record(data: &[u8]) -> Option<Record<'_>> {
 
     let ts_ns = u64::from_le_bytes(data[0..8].try_into().ok()?);
     let cap_len = u32::from_le_bytes(data[8..12].try_into().ok()?);
-    let orig_len = u32::from_le_bytes(data[12..16].try_into().ok()?);
+    let raw_orig_len = u32::from_le_bytes(data[12..16].try_into().ok()?);
+    let flags = raw_orig_len >> RECORD_FLAG_SHIFT;
+    let orig_len = raw_orig_len & RECORD_ORIG_LEN_MASK;
 
     let captured = cap_len as usize;
     if captured > MAX_SNAPLEN as usize {
@@ -73,6 +223,7 @@ pub fn parse_record(data: &[u8]) -> Option<Record<'_>> {
         ts_ns,
         cap_len,
         orig_len,
+        flags,
         payload: &data[RECORD_HEADER_LEN..end],
     })
 }

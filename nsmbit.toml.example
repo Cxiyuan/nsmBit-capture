@@ -68,10 +68,13 @@ stats_interval = 5
 # Stage 4: real-time delivery to the analysis engines (optional)
 #
 # When enabled, every captured frame that matches the symmetric rule is copied
-# to one aggregate veth per engine. The veths are created by the container
-# orchestrator / operator; nsmbit only opens their host end and never creates,
-# deletes or reconfigures them. The host end must have an MTU that can carry
-# `snaplen` (for 9000-byte jumbo frames: `ip link set dev <veth> mtu 9000`).
+# to one aggregate veth per engine. The symmetric rule is evaluated inside the
+# XDP program (LPM tries for `nets`, port/protocol bitmaps); userspace only
+# reads the record's match bit and enqueues the engine copies, so there is no
+# second userspace filter that could drift. The veths are created by the
+# container orchestrator / operator; nsmbit only opens their host end and never
+# creates, deletes or reconfigures them. The host end must have an MTU that can
+# carry `snaplen` (for 9000-byte jumbo frames: `ip link set dev <veth> mtu 9000`).
 #
 # The engine receives the original Ethernet frame, including VLAN/QinQ tags,
 # with no custom metadata; T0 is only in the pcapng archive. A malformed or

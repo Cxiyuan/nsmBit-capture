@@ -13,6 +13,7 @@
 //!   frames were not even enqueued;
 //! * `shutdown_skipped` / `shutdown_queue_dropped` - backlog left at shutdown.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,8 +26,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::filter::{ArchiveMode, Category, Decision, SymFilter};
+use super::filter::{ArchiveMode, SymFilter};
 use super::{EngineConfig, VethPlan};
+use crate::model::{CaptureCounters, XdpFilterConfig, XdpFilterMode};
 use crate::net;
 use crate::sysinfo;
 
@@ -74,40 +76,21 @@ impl GlobalCounters {
         }
     }
 
-    fn record(&self, category: Category, send: bool) {
-        self.evaluated.fetch_add(1, Ordering::Relaxed);
-        match category {
-            Category::Match => {
-                self.passed.fetch_add(1, Ordering::Relaxed);
-            }
-            Category::NoPorts => {
-                self.no_ports.fetch_add(1, Ordering::Relaxed);
-                self.passed.fetch_add(1, Ordering::Relaxed);
-            }
-            Category::Truncated => {
-                self.truncated_headers.fetch_add(1, Ordering::Relaxed);
-                self.passed.fetch_add(1, Ordering::Relaxed);
-            }
-            Category::NonIp => {
-                self.non_ip.fetch_add(1, Ordering::Relaxed);
-                if send {
-                    self.passed.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.non_ip_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Category::ParseFailure => {
-                self.parse_failure.fetch_add(1, Ordering::Relaxed);
-                if send {
-                    self.passed.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.parse_failure_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Category::Filtered => {
-                self.filtered.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    fn add_delta(&self, delta: CaptureCounters) {
+        self.evaluated
+            .fetch_add(delta.evaluated, Ordering::Relaxed);
+        self.passed.fetch_add(delta.passed, Ordering::Relaxed);
+        self.filtered.fetch_add(delta.filtered, Ordering::Relaxed);
+        self.no_ports.fetch_add(delta.no_ports, Ordering::Relaxed);
+        self.non_ip.fetch_add(delta.non_ip, Ordering::Relaxed);
+        self.non_ip_dropped
+            .fetch_add(delta.non_ip_dropped, Ordering::Relaxed);
+        self.parse_failure
+            .fetch_add(delta.parse_failure, Ordering::Relaxed);
+        self.parse_failure_dropped
+            .fetch_add(delta.parse_failure_dropped, Ordering::Relaxed);
+        self.truncated_headers
+            .fetch_add(delta.truncated_headers, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> Value {
@@ -289,27 +272,20 @@ pub struct VethHandle {
     filter: Option<Arc<SymFilter>>,
     archive: ArchiveMode,
     counters: Arc<GlobalCounters>,
+    /// Last per-port XDP counter snapshot, used to add only deltas to the
+    /// process-wide totals (and never double count across stats intervals).
+    counter_state: Arc<Mutex<HashMap<String, CaptureCounters>>>,
 }
 
 impl VethHandle {
-    fn classify(&self, frame: &[u8], truncated: bool) -> Decision {
-        match &self.filter {
-            Some(filter) => filter.decide(frame, truncated),
-            None => Decision::pass(),
+    /// Enqueues one ring record whose XDP match bit is set. The filter decision
+    /// itself was made in XDP; this function never parses or re-filters.
+    pub fn ingest(&self, frame: &[u8], t0_ns: u64, orig_len: u32, matched: bool) {
+        if !matched || self.engines.is_empty() {
+            return;
         }
-    }
 
-    /// Classifies one frame, updates the counters and enqueues the engine
-    /// copies. Called from the capture loop; never blocks.
-    pub fn ingest(&self, frame: &[u8], t0_ns: u64, orig_len: u32) -> Decision {
         let truncated = orig_len > frame.len() as u32;
-        let decision = self.classify(frame, truncated);
-        self.counters.record(decision.category, decision.send);
-
-        if !decision.send || self.engines.is_empty() {
-            return decision;
-        }
-
         let live = self.engines.iter().any(|engine| engine.sender.is_some());
         if !live {
             for engine in &self.engines {
@@ -318,7 +294,7 @@ impl VethHandle {
                     .engine_failed_skipped
                     .fetch_add(1, Ordering::Relaxed);
             }
-            return decision;
+            return;
         }
 
         let bytes: Arc<[u8]> = Arc::from(frame);
@@ -353,36 +329,58 @@ impl VethHandle {
                 }
             }
         }
-        decision
     }
 
     /// Accounts for one record that was still in the XDP ring after the bounded
-    /// shutdown drain. It is not delivered (the pcapng is already finalised)
-    /// but it is classified and counted, so shutdown loss is never silent.
-    ///
-    /// Returns whether the archive filter would have written the record.
-    pub fn note_shutdown_skipped(&self, frame: &[u8], orig_len: u32) -> bool {
-        let truncated = orig_len > frame.len() as u32;
-        let decision = self.classify(frame, truncated);
-        self.counters.record(decision.category, decision.send);
-        if decision.send {
-            self.counters
+    /// shutdown drain. It is not delivered (the pcapng is already finalised),
+    /// but every matched frame is counted so shutdown loss is never silent.
+    pub fn note_shutdown_skipped(&self, matched: bool) {
+        if !matched {
+            return;
+        }
+        self.counters
+            .shutdown_skipped
+            .fetch_add(1, Ordering::Relaxed);
+        for engine in &self.engines {
+            engine
+                .state
                 .shutdown_skipped
                 .fetch_add(1, Ordering::Relaxed);
-            for engine in &self.engines {
-                engine
-                    .state
-                    .shutdown_skipped
-                    .fetch_add(1, Ordering::Relaxed);
-            }
         }
-        self.archive_allows(&decision)
     }
 
-    pub fn archive_allows(&self, decision: &Decision) -> bool {
+    /// Adds the delta between `current` and this port's previous snapshot to
+    /// the process-wide counters. XDP counters are cumulative per program, so
+    /// reading them repeatedly must not double count.
+    pub fn update_counters(&self, key: &str, current: CaptureCounters) {
+        let mut state = match self.counter_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let previous = state.get(key).copied().unwrap_or_default();
+        let delta = current.delta_from(previous);
+        self.counters.add_delta(delta);
+        state.insert(key.to_string(), current);
+    }
+
+    /// Frames the `archive_filter = "veth"` archive excluded for this port.
+    pub fn archive_filtered(&self, counters: &CaptureCounters) -> u64 {
         match self.archive {
-            ArchiveMode::Veth => decision.send,
-            ArchiveMode::All => true,
+            ArchiveMode::Veth => counters.archive_filtered(),
+            ArchiveMode::All => 0,
+        }
+    }
+
+    /// Filter description that must be installed in the XDP program before it
+    /// is attached to this port.
+    pub fn xdp_config(&self) -> XdpFilterConfig {
+        match &self.filter {
+            Some(filter) => filter.xdp_config(self.archive),
+            None => XdpFilterConfig {
+                mode: XdpFilterMode::All,
+                archive_all: self.archive == ArchiveMode::All,
+                ..XdpFilterConfig::default()
+            },
         }
     }
 
@@ -690,6 +688,7 @@ pub fn start(plan: Option<&VethPlan>, snaplen: u32) -> (Option<VethRuntime>, Opt
         filter: plan.filter.clone(),
         archive: plan.archive,
         counters: Arc::clone(&counters),
+        counter_state: Arc::new(Mutex::new(HashMap::new())),
     };
     let runtime = VethRuntime {
         engines: runtimes,
@@ -1006,6 +1005,10 @@ fn transmit(
         }
 
         if code == Some(libc::ENETDOWN) || code == Some(libc::ENODEV) || code == Some(libc::ENXIO) {
+            // The frame that observed the removal is itself a failed send: count
+            // it before disabling the path so the per-engine conservation
+            // equation (sent + errors + drops == passed) stays exact.
+            state.send_errors.fetch_add(1, Ordering::Relaxed);
             state.fail(format!(
                 "veth send failed ({error}); the interface may have been removed; disabling this \
                  engine path"

@@ -2,13 +2,19 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
+use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{Array, MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::xdp::{XdpError, XdpLinkId, XdpMode};
 use aya::programs::{ProgramError, Xdp};
 use aya::{Ebpf, EbpfError};
 
 use crate::error::{interface, internal, permission, ProbeError};
-use crate::model::{Mode, RING_BUFFER_BYTES};
+use crate::model::{
+    CaptureCounters, Mode, XdpFilterConfig, XdpFilterMode, XdpFilterValue, XdpIpv6Addr,
+    C_EVALUATED, C_FILTERED, C_NON_IP, C_NON_IP_DROPPED, C_NO_PORTS, C_PARSE_FAILURE,
+    C_PARSE_FAILURE_DROPPED, C_PASSED, C_TRUNCATED_HEADERS, RING_BUFFER_BYTES,
+    XDP_COUNTER_COUNT,
+};
 
 /// aya-backed capture session.
 ///
@@ -20,6 +26,7 @@ pub struct AyaBackend {
     link_id: Option<XdpLinkId>,
     ring: RingBuf<MapData>,
     drops_map: PerCpuArray<MapData, u64>,
+    counters_map: PerCpuArray<MapData, u64>,
     ebpf: Ebpf,
     mode: Mode,
     ring_buffer_bytes: u32,
@@ -28,7 +35,13 @@ pub struct AyaBackend {
 impl AyaBackend {
     pub fn open(iface: &str, snaplen: u32) -> Result<Self, ProbeError> {
         let object = ::aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/xdp_capture.o"));
-        Self::open_with_object(iface, snaplen, object, RING_BUFFER_BYTES)
+        Self::open_with_object(
+            iface,
+            snaplen,
+            object,
+            RING_BUFFER_BYTES,
+            &XdpFilterConfig::disabled(),
+        )
     }
 
     /// Opens the backend from a caller-supplied eBPF object.
@@ -37,11 +50,16 @@ impl AyaBackend {
     /// `nsmbit` binary and passes the selected one here. Keeping the bytes out
     /// of the library means the stage-0 `nsmbit-probe` binary still contains
     /// exactly one embedded eBPF object, as its end-to-end fixtures assume.
+    ///
+    /// `filter` is installed before the program is loaded: `[veth]` uses the
+    /// symmetric XDP rule, every other capture path uses
+    /// [`XdpFilterConfig::disabled`] (copy all, no parsing).
     pub fn open_with_object(
         iface: &str,
         snaplen: u32,
         object: &[u8],
         ring_buffer_bytes: u32,
+        filter: &XdpFilterConfig,
     ) -> Result<Self, ProbeError> {
         let mut ebpf = Ebpf::load(object).map_err(map_ebpf_error)?;
 
@@ -56,6 +74,8 @@ impl AyaBackend {
                 internal(format!("failed to write snaplen to `config`: {error}"))
             })?;
         }
+
+        apply_filter(&mut ebpf, filter)?;
 
         let (mode, link_id) = {
             let program = ebpf
@@ -80,10 +100,17 @@ impl AyaBackend {
         let drops_map: PerCpuArray<MapData, u64> = PerCpuArray::try_from(drops_map)
             .map_err(|error| internal(format!("`drops` is not a per-CPU array: {error}")))?;
 
+        let counters_map = ebpf
+            .take_map("counters")
+            .ok_or_else(|| internal("eBPF object is missing the `counters` map"))?;
+        let counters_map: PerCpuArray<MapData, u64> = PerCpuArray::try_from(counters_map)
+            .map_err(|error| internal(format!("`counters` is not a per-CPU array: {error}")))?;
+
         Ok(Self {
             link_id: Some(link_id),
             ring,
             drops_map,
+            counters_map,
             ebpf,
             mode,
             ring_buffer_bytes,
@@ -189,6 +216,40 @@ impl AyaBackend {
         Ok(values.iter().copied().sum())
     }
 
+    /// Reads and sums the stage-4 XDP filter counters across CPUs.
+    ///
+    /// The XDP program increments these only for frames whose ring copy
+    /// succeeded (or that were filtered without needing a copy), so
+    /// `evaluated` stays exactly accountable by the per-engine delivery
+    /// counters. In `filter = "disabled"` mode every counter stays zero.
+    pub fn capture_counters(&self) -> Result<CaptureCounters, ProbeError> {
+        Ok(CaptureCounters {
+            evaluated: self.counter(C_EVALUATED)?,
+            passed: self.counter(C_PASSED)?,
+            filtered: self.counter(C_FILTERED)?,
+            non_ip: self.counter(C_NON_IP)?,
+            non_ip_dropped: self.counter(C_NON_IP_DROPPED)?,
+            parse_failure: self.counter(C_PARSE_FAILURE)?,
+            parse_failure_dropped: self.counter(C_PARSE_FAILURE_DROPPED)?,
+            no_ports: self.counter(C_NO_PORTS)?,
+            truncated_headers: self.counter(C_TRUNCATED_HEADERS)?,
+        })
+    }
+
+    fn counter(&self, index: usize) -> Result<u64, ProbeError> {
+        if index >= XDP_COUNTER_COUNT {
+            return Err(internal(format!(
+                "XDP counter index {index} is outside the compiled map ({XDP_COUNTER_COUNT} \
+                 entries)"
+            )));
+        }
+        let values = self
+            .counters_map
+            .get(&(index as u32), 0)
+            .map_err(|error| internal(format!("failed to read XDP counter {index}: {error}")))?;
+        Ok(values.iter().copied().sum())
+    }
+
     /// Detaches the XDP program. Dropping the backend afterwards closes the
     /// remaining file descriptors.
     ///
@@ -209,6 +270,82 @@ impl AyaBackend {
         }
         Ok(())
     }
+}
+
+fn apply_filter(ebpf: &mut Ebpf, filter: &XdpFilterConfig) -> Result<(), ProbeError> {
+    {
+        let map = ebpf
+            .map_mut("filter_config")
+            .ok_or_else(|| internal("eBPF object is missing the `filter_config` map"))?;
+        let mut config: Array<&mut MapData, XdpFilterValue> = Array::try_from(map)
+            .map_err(|error| internal(format!("`filter_config` map type is invalid: {error}")))?;
+        config.set(0, filter.value(), 0).map_err(|error| {
+            internal(format!("failed to write the XDP filter mode: {error}"))
+        })?;
+    }
+
+    if filter.mode != XdpFilterMode::Symmetric {
+        return Ok(());
+    }
+
+    if !filter.nets_v4.is_empty() {
+        let map = ebpf
+            .map_mut("nets_v4")
+            .ok_or_else(|| internal("eBPF object is missing the `nets_v4` map"))?;
+        let mut trie: LpmTrie<&mut MapData, u32, u8> = LpmTrie::try_from(map)
+            .map_err(|error| internal(format!("`nets_v4` LPM trie is invalid: {error}")))?;
+        for (address, prefix) in &filter.nets_v4 {
+            let key = Key::new(u32::from(*prefix), u32::from(*address).to_be());
+            trie.insert(&key, 1u8, 0).map_err(|error| {
+                internal(format!("failed to insert {address}/{prefix} into `nets_v4`: {error}"))
+            })?;
+        }
+    }
+
+    if !filter.nets_v6.is_empty() {
+        let map = ebpf
+            .map_mut("nets_v6")
+            .ok_or_else(|| internal("eBPF object is missing the `nets_v6` map"))?;
+        let mut trie: LpmTrie<&mut MapData, XdpIpv6Addr, u8> = LpmTrie::try_from(map)
+            .map_err(|error| internal(format!("`nets_v6` LPM trie is invalid: {error}")))?;
+        for (address, prefix) in &filter.nets_v6 {
+            let key = Key::new(
+                u32::from(*prefix),
+                XdpIpv6Addr(address.octets()),
+            );
+            trie.insert(&key, 1u8, 0).map_err(|error| {
+                internal(format!("failed to insert {address}/{prefix} into `nets_v6`: {error}"))
+            })?;
+        }
+    }
+
+    if !filter.ports.is_empty() {
+        let map = ebpf
+            .map_mut("ports")
+            .ok_or_else(|| internal("eBPF object is missing the `ports` map"))?;
+        let mut ports: Array<&mut MapData, u8> = Array::try_from(map)
+            .map_err(|error| internal(format!("`ports` bitmap map is invalid: {error}")))?;
+        for port in &filter.ports {
+            ports.set(u32::from(*port), 1u8, 0).map_err(|error| {
+                internal(format!("failed to add port {port} to the XDP filter: {error}"))
+            })?;
+        }
+    }
+
+    if !filter.protos.is_empty() {
+        let map = ebpf
+            .map_mut("protos")
+            .ok_or_else(|| internal("eBPF object is missing the `protos` map"))?;
+        let mut protos: Array<&mut MapData, u8> = Array::try_from(map)
+            .map_err(|error| internal(format!("`protos` bitmap map is invalid: {error}")))?;
+        for proto in &filter.protos {
+            protos.set(u32::from(*proto), 1u8, 0).map_err(|error| {
+                internal(format!("failed to add protocol {proto} to the XDP filter: {error}"))
+            })?;
+        }
+    }
+
+    Ok(())
 }
 
 fn attach(xdp: &mut Xdp, iface: &str) -> Result<(Mode, XdpLinkId), ProbeError> {

@@ -75,6 +75,9 @@ VETH DELIVERY (config file only)
     (src_ip in nets OR dst_ip in nets)
     AND (src_port in ports OR dst_port in ports)
     AND (proto in protos, if configured)
+  The rule is compiled into the XDP program (LPM tries plus port/protocol
+  bitmaps); the ring record carries the match bit, and userspace only enqueues
+  the engine copies. There is no second userspace packet filter.
   Non-IP and malformed frames are counted and not sent by default; use
   non_ip = \"pass\" / parse_failure = \"pass\" to forward them. Frames truncated
   by snaplen are forwarded and counted. archive_filter = \"veth\" (default)

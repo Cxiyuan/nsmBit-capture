@@ -38,7 +38,8 @@ use crate::capture::{
 };
 use crate::error::{interface, internal, io as io_error, permission, usage, ProbeError};
 use crate::model::{
-    parse_record, Mode, DEFAULT_SNAPLEN, MAX_SNAPLEN, MIN_SNAPLEN, STAGE1_RING_BUFFER_BYTES,
+    parse_record, Mode, XdpFilterConfig, DEFAULT_SNAPLEN, MAX_SNAPLEN, MIN_SNAPLEN,
+    RECORD_FLAG_MATCH, STAGE1_RING_BUFFER_BYTES,
 };
 use crate::net::{self, PromiscGuard};
 use crate::pcapng::PcapNgWriter;
@@ -557,6 +558,10 @@ fn run_session(
         config.snaplen,
         object.object,
         config.ring_buffer_bytes,
+        &veth
+            .as_ref()
+            .map(VethHandle::xdp_config)
+            .unwrap_or_else(XdpFilterConfig::disabled),
     ) {
         Ok(backend) => backend,
         Err(error) => {
@@ -759,15 +764,19 @@ fn finish_session(
             match parse_record(data) {
                 None => stats.user_drops = stats.user_drops.saturating_add(1),
                 Some(record) => {
-                    let archive = if let Some(handle) = veth {
-                        handle.note_shutdown_skipped(record.payload, record.orig_len)
-                    } else {
-                        config
-                            .filter
-                            .as_ref()
-                            .is_none_or(|filter| filter.matches(record.payload))
-                    };
-                    if archive {
+                    if let Some(handle) = veth {
+                        // XDP already counted every evaluated frame. A record
+                        // still in the ring would have been written and (when
+                        // matched) delivered; count the unflushed archive
+                        // record and the per-engine delivery skip explicitly.
+                        let matched = record.flags & RECORD_FLAG_MATCH != 0;
+                        handle.note_shutdown_skipped(matched);
+                        shutdown_drops = shutdown_drops.saturating_add(1);
+                    } else if config
+                        .filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.matches(record.payload))
+                    {
                         shutdown_drops = shutdown_drops.saturating_add(1);
                     } else {
                         stats.filtered = stats.filtered.saturating_add(1);
@@ -798,6 +807,24 @@ fn finish_session(
         }
     };
     stats.drops = kernel_drops.saturating_add(stats.user_drops);
+
+    // Final XDP counter snapshot, after the producer was detached and the ring
+    // backlog drained. `stats.filtered` keeps the pcapng meaning: frames the
+    // archive excluded (only possible with archive_filter = "veth").
+    if let Some(handle) = veth {
+        match backend.capture_counters() {
+            Ok(counters) => {
+                handle.update_counters(&config.iface, counters);
+                stats.filtered = handle.archive_filtered(&counters);
+            }
+            Err(error) => {
+                // A counter that cannot be read must not be reported as zero:
+                // the veth accounting would silently under-report.
+                failures.push(error);
+                reason = ExitReason::Error;
+            }
+        }
+    }
 
     if let Some(guard) = promisc_guard {
         if let Err(error) = guard.restore() {
@@ -1039,26 +1066,20 @@ fn capture_loop(
                     return true;
                 };
 
-                if let Some(filter) = &config.filter {
+                if let Some(handle) = veth {
+                    // The XDP program already classified the frame and set the
+                    // match bit; userspace only enqueues the engine copies. In
+                    // `archive_filter = "veth"` mode XDP did not even copy
+                    // non-matching frames; in "all" mode it did, with the match
+                    // bit clear, so the pcapng keeps them and the engines do
+                    // not.
+                    let matched = record.flags & RECORD_FLAG_MATCH != 0;
+                    handle.ingest(record.payload, record.ts_ns, record.orig_len, matched);
+                } else if let Some(filter) = &config.filter {
                     if !filter.matches(record.payload) {
                         stats.filtered = stats.filtered.saturating_add(1);
                         return true;
                     }
-                }
-
-                // Stage-4 veth delivery. Classification happens once and is
-                // shared by the engine copies and (by default) the archive, so
-                // the engine sees approximately what the pcapng file contains.
-                // `ingest` only enqueues a non-blocking copy per engine.
-                let archive = if let Some(handle) = veth {
-                    let decision = handle.ingest(record.payload, record.ts_ns, record.orig_len);
-                    handle.archive_allows(&decision)
-                } else {
-                    true
-                };
-                if !archive {
-                    stats.filtered = stats.filtered.saturating_add(1);
-                    return true;
                 }
 
                 let captured_len = record.payload.len().min(config.snaplen as usize) as u32;
@@ -1167,6 +1188,13 @@ fn capture_loop(
 
         if now.duration_since(last_stats) >= config.stats_interval {
             last_stats = now;
+            if let Some(handle) = veth {
+                // XDP owns the filter counters; add only this interval's delta
+                // so repeated reads never double count.
+                let counters = backend.capture_counters()?;
+                handle.update_counters(&config.iface, counters);
+                stats.filtered = handle.archive_filtered(&counters);
+            }
             let kernel_drops = backend.drops()?;
             stats.drops = kernel_drops.saturating_add(stats.user_drops);
             let elapsed_seconds = start.elapsed().as_secs();
