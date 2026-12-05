@@ -942,7 +942,11 @@ pub fn run(options: DaemonOptions) -> Result<(), ProbeError> {
                 let _ = request.reply.send(result);
             }
         })
-        .map_err(|error| internal(format!("cannot start the nsm-capd supervisor thread: {error}")))?;
+        .map_err(|error| {
+            internal(format!(
+                "cannot start the nsm-capd supervisor thread: {error}"
+            ))
+        })?;
     let daemon = Arc::new(Daemon::new(options, spawn_tx));
     let monitor = spawn_monitor(Arc::clone(&daemon));
 

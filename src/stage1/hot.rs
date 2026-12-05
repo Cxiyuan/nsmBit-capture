@@ -157,29 +157,17 @@ impl Effective {
                         "{label}: output must name a file, for example /var/tmp/mirror0.pcapng"
                     )));
                 }
-                let snaplen = port
-                    .snaplen
-                    .or(file.snaplen)
-                    .unwrap_or(DEFAULT_SNAPLEN);
+                let snaplen = port.snaplen.or(file.snaplen).unwrap_or(DEFAULT_SNAPLEN);
                 if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
                     return Err(usage(format!(
                         "{label}: snaplen must be between {MIN_SNAPLEN} and {MAX_SNAPLEN}"
                     )));
                 }
-                let ring_buffer = match port
-                    .ring_buffer
-                    .as_ref()
-                    .or(file.ring_buffer.as_ref())
-                {
+                let ring_buffer = match port.ring_buffer.as_ref().or(file.ring_buffer.as_ref()) {
                     Some(value) => config::ring_buffer(value)?,
                     None => STAGE1_RING_BUFFER_BYTES,
                 };
-                let stats = resolve_stats_path(
-                    port.stats,
-                    &port.stats_path,
-                    &port.output,
-                    &label,
-                )?;
+                let stats = resolve_stats_path(port.stats, &port.stats_path, &port.output, &label)?;
                 if veth.is_none() {
                     if let Some(expression) = port.filter.as_deref() {
                         PacketFilter::parse(expression).map_err(|error| {
@@ -560,9 +548,10 @@ fn with_session_suffix(path: &Path, session_id: &str) -> PathBuf {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "capture".to_string());
     match path.extension() {
-        Some(extension) => {
-            parent.join(format!("{stem}.{session_id}.{}", extension.to_string_lossy()))
-        }
+        Some(extension) => parent.join(format!(
+            "{stem}.{session_id}.{}",
+            extension.to_string_lossy()
+        )),
         None => parent.join(format!("{stem}.{session_id}")),
     }
 }

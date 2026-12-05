@@ -200,7 +200,14 @@ fn run_inner(
                     control_owned,
                 );
             }
-            return multi::run(&args, explicit, config_file, objects, veth_plan.as_ref(), None);
+            return multi::run(
+                &args,
+                explicit,
+                config_file,
+                objects,
+                veth_plan.as_ref(),
+                None,
+            );
         }
     }
 
