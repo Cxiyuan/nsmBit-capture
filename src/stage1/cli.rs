@@ -76,9 +76,9 @@ VETH DELIVERY (config file only)
     AND (src_port in ports OR dst_port in ports)
     AND (proto in protos, if configured)
   Non-IP and malformed frames are counted and not sent by default; use
-  non_ip = "pass" / parse_failure = "pass" to forward them. Frames truncated
-  by snaplen are forwarded and counted. archive_filter = "veth" (default)
-  keeps the pcapng archive aligned with the engine copies; "all" archives
+  non_ip = \"pass\" / parse_failure = \"pass\" to forward them. Frames truncated
+  by snaplen are forwarded and counted. archive_filter = \"veth\" (default)
+  keeps the pcapng archive aligned with the engine copies; \"all\" archives
   everything. --filter and [[capture]].filter cannot be combined with [veth].
   See nsmbit.toml.example for the full schema. A missing veth, insufficient
   MTU, lost permission or full send queue disables/counts that engine path
