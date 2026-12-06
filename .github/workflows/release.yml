@@ -9,9 +9,10 @@ name: Release validation (Ubuntu 26.04)
 # secrets. A tag trigger is intentionally not enabled until the runner is
 # registered and the release process is approved.
 #
-# Required runner labels: self-hosted, linux, x64, ubuntu-26.04
-# Runner requirements: Ubuntu 26.04 amd64, Linux >= 5.18, passwordless sudo (or
-# root), veth/netns/XDP capability, network access to apt/crates.io.
+# Required runner labels: self-hosted, linux, x64, nss, capture
+# Runner requirements: Ubuntu 26.04 amd64 (still enforced by Preflight), Linux
+# >= 5.18, passwordless sudo (or root), veth/netns/XDP capability, network
+# access to apt/crates.io.
 
 on:
   workflow_dispatch:
@@ -34,7 +35,7 @@ defaults:
 jobs:
   deb-release-validation:
     name: deb build/install (ubuntu-26.04)
-    runs-on: [self-hosted, linux, x64, ubuntu-26.04]
+    runs-on: [self-hosted, linux, x64, nss, capture]
     timeout-minutes: 120
     steps:
       - name: Clean stale self-hosted workspace
