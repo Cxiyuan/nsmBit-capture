@@ -42,7 +42,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Preflight (Ubuntu 26.04, kernel, sudo, required tools)
+      - name: Preflight (Ubuntu 26.04, kernel, passwordless sudo, base tools)
         run: |
           set -euo pipefail
           umask 077
@@ -68,11 +68,22 @@ jobs:
             exit 1
           fi
           if [ "$(id -u)" -ne 0 ]; then
-            sudo -n true
+            require_sudo() {
+              local label="$1"
+              shift
+              local output
+              if ! output="$(sudo -n "$@" 2>&1)"; then
+                echo "::error::passwordless sudo is required for ${label}; got: ${output}. Configure NOPASSWD or run the runner as root; do not bypass."
+                exit 1
+              fi
+            }
+            require_sudo apt-get apt-get --version
+            require_sudo python3 python3 --version
+            require_sudo chown chown --version
           fi
-          for tool in git dpkg; do
+          for tool in curl tar git python3; do
             if ! command -v "$tool" >/dev/null 2>&1; then
-              echo "::error::required tool '$tool' is not installed"
+              echo "::error::required base tool '$tool' is not installed"
               exit 1
             fi
           done
@@ -93,28 +104,46 @@ jobs:
           $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             debhelper build-essential cargo rustc clang libc6-dev \
             iproute2 procps tcpdump python3
-          echo "rustc: $(rustc --version)"
-          echo "cargo: $(cargo --version)"
-          echo "clang: $(clang --version)"
-          for package in rustc cargo; do
-            version="$(dpkg-query -W -f='${Version}' "$package")"
-            echo "$package dpkg version: $version"
-            if ! dpkg --compare-versions "$version" ge 1.87; then
-              echo "::error::$package $version does not satisfy debian/control Build-Depends (>= 1.87); fix the packaging dependency instead of bypassing it."
+          echo "build dependencies installed"
+
+      - name: Verify build tools
+        run: |
+          set -euo pipefail
+          umask 077
+          for tool in rustc cargo clang dpkg-buildpackage dpkg-checkbuilddeps dpkg-deb dpkg-query gcc make dh ip python3 ss sysctl tcpdump ldd; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::required build tool '$tool' is not installed after apt-get install"
               exit 1
             fi
           done
-          clang_version="$(dpkg-query -W -f='${Version}' clang)"
+          rustc --version
+          cargo --version
+          clang --version
+          for package in rustc cargo; do
+            if ! version="$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null)"; then
+              echo "::error::$package is not installed after apt-get; cannot build the deb"
+              exit 1
+            fi
+            echo "$package dpkg version: $version"
+            if ! dpkg --compare-versions "$version" ge 1.87; then
+              echo "::error::26.04 package source $package $version does not satisfy debian/control Build-Depends (>= 1.87); do not bypass with rustup"
+              exit 1
+            fi
+          done
+          if ! clang_version="$(dpkg-query -W -f='${Version}' clang 2>/dev/null)"; then
+            echo "::error::clang is not installed after apt-get"
+            exit 1
+          fi
+          echo "clang dpkg version: $clang_version"
           if ! dpkg --compare-versions "$clang_version" ge 14; then
             echo "::error::clang $clang_version does not satisfy debian/control Build-Depends (>= 14)"
             exit 1
           fi
-          for tool in ip python3 dpkg-deb dpkg-buildpackage dpkg-checkbuilddeps dpkg-query ss sysctl tcpdump ldd; do
-            if ! command -v "$tool" >/dev/null 2>&1; then
-              echo "::error::required tool '$tool' is not installed"
-              exit 1
-            fi
-          done
+          if ! debhelper_version="$(dpkg-query -W -f='${Version}' debhelper 2>/dev/null)"; then
+            echo "::error::debhelper is not installed after apt-get"
+            exit 1
+          fi
+          echo "debhelper dpkg version: $debhelper_version"
 
       - name: Build the Debian package
         run: |

@@ -2,20 +2,29 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v0.3（2026-12-06） |
-| 状态 | **未执行（缺 runner）**：`ubuntu-26.04` self-hosted runner 尚未提供；workflow 只提交，未触发。本文件定义命令、预期与判定，不代表任何用例已通过 |
+| 文档版本 | v0.4（2026-12-06） |
+| 状态 | **首次执行失败，待重跑**：runner `nsm-cap-2604` 已 online；run 47653708165 在 preflight 因 `sudo` 需要密码失败（不是 cargo/rustc 缺失）。26.04 仍未验证通过 |
 | 所有者 | tester |
-| 关联 | PR #38（`feat/FP-REL.1-deb-packaging`；打包基线 `f7d2c43`，后续 license clarity 提交增加 `LICENSES/`）；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
+| 关联 | PR #38（已合并到 main `0ea2cff`）；本修复走新的 CI PR；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
 | 工作流 | `.github/workflows/release.yml`，名称 `Release validation (Ubuntu 26.04)` |
-| 运行环境 | `runs-on: [self-hosted, linux, x64, ubuntu-26.04]`；Ubuntu 26.04 amd64；Linux >= 5.18；root/sudo；veth/netns/XDP |
+| 运行环境 | `runs-on: [self-hosted, linux, x64, ubuntu-26.04]`；Ubuntu 26.04 amd64；Linux >= 5.18；root 或 passwordless sudo；veth/netns/XDP |
 | 触发 | **仅 `workflow_dispatch`**；不使用 `pull_request`；不使用 secrets；不对 fork PR 开放 |
 
 ## 0. 执行状态声明
 
-- 本流水线**尚未执行**。原因是缺少用户提供的 Ubuntu 26.04 self-hosted runner（标签 `self-hosted,linux,x64,ubuntu-26.04`）。
-- workflow 已提交到 PR #38 分支，但**没有触发**；GitHub 上不存在对应的 run、日志或 deb 产物。
-- 在真实 run 出现并有证据前，不得写“已支持 Ubuntu 26.04”“已在 26.04 验证通过”“deb 已验证可用”。
-- 云端 GitHub 托管 Ubuntu 22.04/24.04 的 CI 只证明 5.18+ 代码路径，**不等于** 26.04 验证。
+- runner `nsm-cap-2604` 已部署并 online（Ubuntu 26.04.1、内核 7.0.0-44、用户 `runner` 在 sudo 组）。
+- 首次 run **47653708165** 在 Preflight 失败，实际错误是 `sudo: interactive authentication is required`；不是 cargo/rustc/clang 等构建工具缺失。
+- 修复方向：Preflight 只检查 base 工具和实际需要的 sudo 命令；构建工具在 `apt-get install` 之后单独 “Verify build tools” 检查。
+- 26.04 仍未验证通过；不得写“已支持 Ubuntu 26.04”“已在 26.04 验证通过”“deb 已验证可用”。
+
+## 0.1 首次执行记录
+
+- run: 47653708165（main `0ea2cff`）
+- 失败步骤：Preflight
+- 关键日志：`sudo: interactive authentication is required`
+- 根因：runner 用户 `runner` 在 sudo 组，但 sudo 需要密码；workflow 无法交互输入密码。runner 在 sudo 组不等于 passwordless sudo。
+- 需要的环境修复：为 runner 配置 `NOPASSWD`（至少覆盖 workflow 实际使用的 `apt-get`、`python3`、`chown`），或让 self-hosted runner 以 root 运行。
+- 修复后仍需重跑完整 release workflow；不能跳过 Preflight 或弱化权限检查。
 
 ## 1. 前置条件
 
@@ -23,10 +32,10 @@
 |---|---|---|
 | OS | Ubuntu 26.04 amd64（`/etc/os-release` 的 `ID=ubuntu`、`VERSION_ID="26.04"`） | 预检直接失败，不降级到 22.04/24.04 |
 | 内核 | Linux >= 5.18（XDP 基线） | 预检失败 |
-| 权限 | root 或可 `sudo -n` 的 runner 用户 | 预检失败；不跳过 veth/XDP/deb 用例 |
+| 权限 | root 或 **passwordless sudo**（至少覆盖 `apt-get`、`python3`、`chown`）；仅在 sudo 组但 sudo 需要密码会失败 | 预检失败并提示配置 NOPASSWD 或 root；不跳过 veth/XDP/deb 用例 |
 | 网络接口 | 可创建 veth/netns，XDP 可挂载 | 抓包用例失败，workflow 红 |
 | 包源 | 可 `apt-get update` 安装 `debhelper/build-essential/cargo/rustc/clang/libc6-dev`，可访问 crates.io（`--locked`） | 构建失败，workflow 红 |
-| 工具 | `iproute2`（`ip`/`ss`）、`procps`（`sysctl`）、`tcpdump`、`python3`、`dpkg-dev` | 预检/运行失败 |
+| Base 工具 | Preflight 只要求 `curl`、`tar`、`git`、`python3`；构建工具由 `apt-get install` 安装后在 “Verify build tools” 检查 | 预检/安装失败 |
 | 磁盘 | 能容纳源码、Cargo target、deb、pcapng 和日志 | 构建/抓包失败，不伪装成功 |
 | 包状态 | runner 上 `nsm-cap` 未安装（`install ok installed` 会拒绝运行） | 先清理 runner；不得在已安装状态上假装“新装验证” |
 | 构建方式 | **只在 GitHub Actions 构建**；本地零构建、零测试、零镜像 | 违反三条铁律 |
@@ -63,12 +72,14 @@ test "$ID" = ubuntu
 test "$VERSION_ID" = 26.04
 uname -r                     # >= 5.18
 if [ "$(id -u)" -ne 0 ]; then
-  sudo -n true               # 非 root 时必须无密码 sudo
+  sudo -n apt-get --version   # 实际需要的 passwordless sudo
+  sudo -n python3 --version
+  sudo -n chown --version
 fi
-command -v ip python3 dpkg git
+command -v curl tar git python3
 ```
 
-判定：任一不满足立即退出非零，不允许“继续但不验证”。
+判定：任一不满足立即退出非零，不允许“继续但不验证”。`sudo -n` 失败时明确提示配置 NOPASSWD 或让 runner 以 root 运行；runner 仅在 sudo 组但 sudo 要密码，视为不满足。
 
 ### 3.2 安装构建依赖（按 PR #38 的 `debian/control`）
 
@@ -78,15 +89,31 @@ $SUDO apt-get update
 $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   debhelper build-essential cargo rustc clang libc6-dev \
   iproute2 procps tcpdump python3
+```
+
+说明：cargo/rustc/clang/dpkg-buildpackage/gcc/make/dh/debhelper 等构建工具**不在 Preflight 检查**，它们由本步骤安装，随后由 3.2.1 验证。
+
+### 3.2.1 验证构建工具
+
+```bash
+for tool in rustc cargo clang dpkg-buildpackage dpkg-checkbuilddeps \
+  dpkg-deb dpkg-query gcc make dh ip python3 ss sysctl tcpdump ldd; do
+  command -v "$tool"
+done
+rustc --version
+cargo --version
+clang --version
 dpkg-query -W -f='${Version}' rustc
 dpkg-query -W -f='${Version}' cargo
 dpkg-query -W -f='${Version}' clang
+dpkg-query -W -f='${Version}' debhelper
 ```
 
 判定：
 
-- `rustc`/`cargo` 的 dpkg 版本必须 `>= 1.87`，`clang >= 14`；不满足时直接红，**不能**用 rustup/手工绕过 `Build-Depends`。
-- 如果 Ubuntu 26.04 发行版 Rust 低于 1.87，这是需要开发/产品决策的环境问题，不是测试可以放宽的条件。
+- 上述命令和包必须存在；缺失即红。
+- `rustc`/`cargo` 的 dpkg 版本必须 `>= 1.87`，`clang >= 14`。
+- 如果 Ubuntu 26.04 发行版 Rust 低于 1.87，明确失败并报“26.04 包源 rustc 不满足 Build-Depends”；**不能**用 rustup/手工绕过 `Build-Depends`，也不能把 `dpkg-checkbuilddeps` 的失败说成工具缺失。
 
 ### 3.3 构建 deb
 
@@ -310,9 +337,9 @@ workflow run 的 artifacts：
 
 ## 9. 当前结论
 
-- 26.04 发布/安装验证：**未执行（缺 runner）**。
-- 没有 26.04 workflow run、日志、deb 产物或安装结果。
-- 在 runner 提供并真实跑绿前，不得对外声明“已支持 Ubuntu 26.04”“deb 已验证”“可发布”。
+- 26.04 发布/安装验证：**首次执行失败，待重跑**。
+- run 47653708165 在 Preflight 失败（`sudo: interactive authentication is required`），没有进入构建/安装；没有成功的 26.04 deb 安装结果。
+- 修复后必须在真实 26.04 runner 上完整跑绿；在跑绿前，不得对外声明“已支持 Ubuntu 26.04”“deb 已验证”“可发布”。
 
 ## 10. 变更记录
 
@@ -321,3 +348,4 @@ workflow run 的 artifacts：
 | v0.1 | 2026-12-06 | 初稿：新增 26.04 deb 构建/安装/抓包/API/卸载验证流水线用例；明确仅在 `workflow_dispatch` + self-hosted `ubuntu-26.04` 运行；记录“未执行（缺 runner）”与不测项 |
 | v0.2 | 2026-12-06 | 修正 conffile 语义：`/etc/nsm-cap/nsm-cap.toml.example` 由 debhelper 注册为 conffile，`dpkg -r` 保留、只有 `dpkg --purge` 删除；workflow 增加 conffiles 包内容检查；脚本/文档同步；LICENSES 检查对齐开发最新四个文件 |
 | v0.3 | 2026-12-06 | 首次 dispatch/tag 前硬化：`LICENSES/` 改为强制存在并精确四个文件，缺失即红；`actions/checkout`/`actions/upload-artifact` 固定 commit SHA；release workflow 与 `upload-e2e-artifacts` 兼容 root/无 sudo，非 root 权限失败仍红 |
+| v0.4 | 2026-12-06 | 首次 26.04 run 47653708165 因 sudo 需要密码失败后修正执行顺序：Preflight 只检查 OS/内核/passwordless sudo/curl/tar/git/python3；构建工具在 apt-get install 后由独立 “Verify build tools” 检查；记录 sudo 组不等于 passwordless sudo，需 NOPASSWD 或 root |
