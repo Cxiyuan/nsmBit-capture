@@ -282,6 +282,21 @@ jobs:
           done
           echo "deb metadata, dependency and content checks passed"
 
+      - name: Ensure clean nsm-cap package state
+        run: |
+          set -euo pipefail
+          if dpkg-query -W -f=${Status} nsm-cap >/dev/null 2>&1; then
+            if [ "$(id -u)" -eq 0 ]; then
+              apt-get purge -y nsm-cap
+            else
+              sudo -n apt-get purge -y nsm-cap
+            fi
+          fi
+          if dpkg-query -W -f=${Status} nsm-cap >/dev/null 2>&1; then
+            echo "::error::stale nsm-cap package is still registered after purge"
+            exit 1
+          fi
+
       - name: Install deb, version, nsm-capd, veth capture, API, uninstall/reinstall
         run: |
           set -euo pipefail

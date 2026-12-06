@@ -1058,15 +1058,14 @@ def cleanup_installed_package():
 
 def run_suite(deb, artifacts):
     preflight(deb)
-    install_log = os.path.join(artifacts, "dpkg-install.log")
-    cmd(["dpkg", "-i", deb], log_path=install_log)
-    assert_package_status_version("install ok installed 1.0.0")
-    check_versions(artifacts)
-    check_installed_files(artifacts)
-    check_ldd(artifacts)
-
     topology = None
     try:
+        install_log = os.path.join(artifacts, "dpkg-install.log")
+        cmd(["dpkg", "-i", deb], log_path=install_log)
+        assert_package_status_version("install ok installed 1.0.0")
+        check_versions(artifacts)
+        check_installed_files(artifacts)
+        check_ldd(artifacts)
         topology = create_topology(artifacts)
         foreground_capture(topology, artifacts)
         daemon_lifecycle(topology, artifacts)
