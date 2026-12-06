@@ -20,17 +20,22 @@ do not own:
   api-concurrency    concurrent status/version/config reads, reloads, PUTs,
                      duplicate starts, and mixed valid/invalid PUTs. Exactly one
                      of two simultaneous starts wins; concurrent PUTs serialize
-                     into one complete on-disk document; no 5xx appears and the
-                     running session is not disturbed.
+                     into one complete on-disk document; a start racing an
+                     external file replacement or a PUT (#31) must have status
+                     paths/multi_port agree with the files actually started,
+                     without overwriting the previous session's files.
   resource-leaks     worker file descriptors, threads and RSS over repeated
                      start/stop cycles plus live traffic, and daemon file
                      descriptors across those cycles. A leak or an RSS above the
                      documented 512 MiB hard limit fails the job.
-  error-paths        a missing interface, a missing output directory, a real
-                     XDP attach conflict between two supervisors, worker
-                     SIGKILL with no automatic restart and successful recovery,
-                     and malformed/oversized HTTP requests that must return a
-                     JSON error without killing the daemon.
+  error-paths        a missing interface (503 worker_unavailable), a missing
+                     output directory (400 invalid_config from the #30 path
+                     preflight), a real XDP attach conflict between two
+                     supervisors, worker SIGKILL with no automatic restart and
+                     successful recovery, malformed/oversized HTTP requests,
+                     and a #32 legal TOML whose JSON-encoded reload exceeds the
+                     control-message limit (400, file unchanged, worker still
+                     running) followed by a 1.5 MiB ordinary hot update.
   multiport-limits   three 64 MiB ports start through the API with independent
                      per-port pcapng/meta/stats and per-port traffic under the
                      512 MiB RSS limit; 4 x 64 MiB, 2 x 128 MiB, 3 x 128 MiB,
@@ -57,6 +62,7 @@ import shutil
 import signal
 import socket
 import sys
+import threading
 import time
 import traceback
 
@@ -72,7 +78,11 @@ from stage6_daemon import (
     put_config,
     read_json,
     send_frame,
+    session_meta_path,
+    session_output_path,
     session_paths,
+    session_suffixed_path,
+    sha256_file,
     sha256_text,
     start_capture,
     status,
@@ -349,6 +359,49 @@ def scenario_config_boundaries(context):
             ("stats = false",),
         )
 
+        # Issue #30: structural path preflight must happen at PUT time, not
+        # after the worker refuses to start. Each case must be a 400 with the
+        # concrete path and leave the file byte-identical.
+        output_dir = context.scratch_path("qa-output-is-dir")
+        os.makedirs(output_dir, exist_ok=True)
+        missing_output_parent = context.scratch_path("qa-missing-output-parent")
+        missing_stats_parent = context.scratch_path("qa-missing-stats-parent")
+        unwritable_stats_parent = context.scratch_path("qa-unwritable-stats")
+        os.makedirs(unwritable_stats_parent, exist_ok=True)
+        os.chmod(unwritable_stats_parent, 0o500)
+        path_cases = [
+            (
+                "output-is-existing-directory",
+                config_text("lo", output_dir),
+                ("output", output_dir, "directory"),
+            ),
+            (
+                "output-parent-missing",
+                config_text("lo", os.path.join(missing_output_parent, "qa.pcapng")),
+                ("output directory", missing_output_parent, "does not exist"),
+            ),
+            (
+                "stats-parent-missing",
+                config_text(
+                    "lo",
+                    output,
+                    stats_path=os.path.join(missing_stats_parent, "qa.stats.jsonl"),
+                ),
+                ("stats directory", missing_stats_parent, "does not exist"),
+            ),
+            (
+                "stats-parent-unwritable",
+                config_text(
+                    "lo",
+                    output,
+                    stats_path=os.path.join(unwritable_stats_parent, "qa.stats.jsonl"),
+                ),
+                ("stats directory", unwritable_stats_parent, "not writable"),
+            ),
+        ]
+        for label, text, fragments in path_cases:
+            reject(label, text, fragments)
+
         # Invalid filter grammar (grammar is also pinned by the Rust contract).
         invalid_filters = [
             "",
@@ -395,6 +448,37 @@ def scenario_config_boundaries(context):
         reject("max-file-size-zero", config_text("lo", output, max_file_size="0"), ("max_file_size",))
         reject("max-file-size-too-large", config_text("lo", output, max_file_size="11TiB"), ("max_file_size",))
         reject("reserve-size-invalid", config_text("lo", output, reserve_size="not-a-size"), ("reserve_size",))
+
+        # Issue #30 also requires the same structural check on start: a config
+        # already on disk with an invalid path must return 400 invalid_config
+        # (not a worker 503), and must not spawn a worker or rewrite the file.
+        for label, text, fragments in path_cases:
+            write_private_text(config, text)
+            status_code, payload = api_json(daemon.socket_path, "POST", API + "/capture/start")
+            error = check_error_response(status_code, payload, 400, "invalid_config")
+            message = error["message"].lower()
+            for fragment in fragments:
+                check(
+                    fragment.lower() in message,
+                    "{} start error does not name {!r}: {}".format(label, fragment, error["message"]),
+                )
+            check(
+                read_text(config) == text,
+                "{} start changed the configuration file".format(label),
+            )
+            after_start = status(daemon.socket_path)
+            check(
+                after_start["state"] == "idle",
+                "{} start left state {}".format(label, after_start["state"]),
+            )
+            check(
+                after_start["worker_pid"] is None,
+                "{} start spawned a worker".format(label),
+            )
+            write_private_text(config, baseline)
+            checked.append("{}:start".format(label))
+        os.chmod(unwritable_stats_parent, 0o700)
+        check(read_text(config) == baseline, "the baseline was not restored after start rejections")
 
         # The unchanged file is still the exact baseline after all rejections.
         status_code, headers, body = unix_http(daemon.socket_path, "GET", API + "/config")
@@ -453,9 +537,13 @@ def scenario_api_concurrency(context):
     """Concurrent API clients must serialize without corrupting config/state."""
     topology = VethTopology(context, "qac", mtu=9000)
     topology.create()
+    second = SimpleVeth(context, 0, "qa-conc-second")
+    second.create()
     config = context.scratch_path("qa-concurrency.toml")
     output = context.scratch_path("qa-concurrency.pcapng")
     stats_path = context.scratch_path("qa-concurrency.custom.stats.jsonl")
+    multi_output = context.scratch_path("qa-concurrency-multi.pcapng")
+    multi_stats = context.scratch_path("qa-concurrency-multi.stats.jsonl")
 
     def text(stats_interval):
         return config_text(
@@ -465,6 +553,112 @@ def scenario_api_concurrency(context):
             stats_path=stats_path,
             stats_interval=stats_interval,
         )
+
+    def multi_text():
+        return multiport_config(
+            [
+                {
+                    "iface": topology.host_if,
+                    "output": output,
+                    "filter": "port=44000",
+                    "stats": True,
+                    "stats_path": stats_path,
+                },
+                {
+                    "iface": second.host_if,
+                    "output": multi_output,
+                    "filter": "port=44001",
+                    "stats": True,
+                    "stats_path": multi_stats,
+                },
+            ]
+        )
+
+    def replace_config_atomically(value):
+        temporary = context.scratch_path("qa-concurrency.next.toml")
+        write_private_text(temporary, value)
+        os.replace(temporary, config)
+
+    def assert_status_matches(mode, session):
+        """#31: status paths, multi_port and the files on disk must agree."""
+        session_id = session["session_id"]
+        expected = [(topology.host_if, output, stats_path)]
+        if mode == "multi":
+            expected.append((second.host_if, multi_output, multi_stats))
+        check(
+            session["multi_port"] == (mode == "multi"),
+            "{} session multi_port is {!r}".format(mode, session["multi_port"]),
+        )
+        ports = session["ports"]
+        check(
+            len(ports) == len(expected),
+            "{} session has {} ports, expected {}".format(mode, len(ports), len(expected)),
+        )
+        for index, (port, (iface, base, stats_base)) in enumerate(zip(ports, expected)):
+            check(port["iface"] == iface, "port #{} iface is {!r}".format(index + 1, port["iface"]))
+            check(
+                port["output"] == session_output_path(base, session_id),
+                "port #{} output {!r} does not match the started configuration".format(
+                    index + 1, port["output"]
+                ),
+            )
+            check(
+                port["meta"] == session_meta_path(base, session_id),
+                "port #{} meta {!r} does not match the started configuration".format(
+                    index + 1, port["meta"]
+                ),
+            )
+            check(
+                port["stats"] == session_suffixed_path(stats_base, session_id),
+                "port #{} stats {!r} does not match the started configuration".format(
+                    index + 1, port["stats"]
+                ),
+            )
+            # The pcapng is published by finish(); the meta/stats journal exists
+            # while running. A multi-port worker sends `ready` before its port
+            # threads publish the running meta, so wait for these two bounded
+            # artifacts instead of racing the startup handshake. The output path
+            # is asserted after stop in finish_and_hash().
+            wait_until(
+                lambda: os.path.exists(port["meta"]),
+                10,
+                "port #{} meta after start".format(index + 1),
+            )
+            wait_until(
+                lambda: os.path.exists(port["stats"]),
+                10,
+                "port #{} stats after start".format(index + 1),
+            )
+            meta = read_json(port["meta"])
+            check(meta["session_id"] == session_id, "port #{} meta session id differs".format(index + 1))
+            check(meta["status"] == "running", "port #{} meta is not running".format(index + 1))
+
+    def send_session_traffic(session):
+        topologies = {topology.host_if: topology, second.host_if: second}
+        for index, port in enumerate(session["ports"]):
+            destination_port = 44000 if index == 0 else 44001
+            send_frame(
+                topologies[port["iface"]],
+                context.scratch_path("qa-concurrency-snapshot-{}-{}.frame".format(
+                    session["session_id"], index
+                )),
+                udp_frame(57000 + index, destination_port, [10, 40, 1, 2], [10, 40, 1, 3]),
+            )
+            wait_packet_count(port["stats"], 1, timeout=15)
+
+    def finish_and_hash(session):
+        stop_capture(daemon.socket_path)
+        hashes = {}
+        for index, port in enumerate(session["ports"]):
+            meta = read_json(port["meta"])
+            check(meta["status"] == "finished", "port #{} did not finish".format(index + 1))
+            check(
+                os.path.exists(port["output"]),
+                "port #{} pcapng was not published on finish".format(index + 1),
+            )
+            for path in (port["output"], port["meta"], port["stats"]):
+                hashes[path] = sha256_file(path)
+        return hashes
 
     write_private_text(config, text(1))
     daemon = Daemon(context, "qa-concurrency", config)
@@ -592,17 +786,115 @@ def scenario_api_concurrency(context):
             )
         check(read_text(config) == valid_text, "an invalid concurrent PUT reached the file")
         check(status(daemon.socket_path)["state"] == "idle", "mixed PUTs changed the state")
+
+        # Issue #31: an external editor replacing the file during start must not
+        # make status disagree with the session actually started. The daemon
+        # snapshots the validated text under the config lock; whichever complete
+        # document the start read, status paths/multi_port and the files must
+        # agree, and the old session files must not be overwritten afterwards.
+        single = text(4)
+        multi = multi_text()
+        replace_config_atomically(single)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            started_future = pool.submit(
+                api_json, daemon.socket_path, "POST", API + "/capture/start"
+            )
+            # Atomic replace: the daemon sees either the old single-port file or
+            # the complete multi-port file, never a truncated TOML document.
+            replace_config_atomically(multi)
+            start_code, start_payload = started_future.result()
+        check(
+            start_code == 200,
+            "start during an external edit returned HTTP {}: {}".format(
+                start_code, json.dumps(start_payload)[:800]
+            ),
+        )
+        first_session = session_paths(start_payload)
+        first_mode = "multi" if first_session["multi_port"] else "single"
+        assert_status_matches(first_mode, first_session)
+        send_session_traffic(first_session)
+        first_hashes = finish_and_hash(first_session)
+
+        # The external edit is now the on-disk document; the next start must use
+        # it and must not touch the previous session's files.
+        check(read_text(config) == multi, "the external edit was not visible on disk")
+        second_started = start_capture(daemon.socket_path)
+        second_session = session_paths(second_started)
+        check(second_session["multi_port"] is True, "the next start did not use the multi-port file")
+        assert_status_matches("multi", second_session)
+        send_session_traffic(second_session)
+        finish_and_hash(second_session)
+        for path, digest in first_hashes.items():
+            check(
+                sha256_file(path) == digest,
+                "the previous session file {} was overwritten".format(path),
+            )
+
+        # Issue #31: start racing an API PUT. Both operations take the config
+        # lock; whichever wins, status must match the started worker and the PUT
+        # may only be 200 (before start) or 422 restart_required (after start).
+        replace_config_atomically(single)
+        barrier = threading.Barrier(2)
+
+        def race_start():
+            barrier.wait()
+            return api_json(daemon.socket_path, "POST", API + "/capture/start")
+
+        def race_put():
+            barrier.wait()
+            return put_config(daemon.socket_path, multi)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            start_future = pool.submit(race_start)
+            put_future = pool.submit(race_put)
+            start_code, start_payload = start_future.result()
+            put_code, put_headers, put_payload, put_raw = put_future.result()
+        check(
+            start_code == 200,
+            "start racing a PUT returned HTTP {}: {}".format(
+                start_code, json.dumps(start_payload)[:800]
+            ),
+        )
+        check(
+            put_code in (200, 422),
+            "PUT racing a start returned HTTP {}: {}".format(put_code, put_raw[:400]),
+        )
+        if put_code == 422:
+            check_error_response(422, put_payload, 422, "restart_required")
+            check(
+                "multi_port" in put_payload["error"]["details"]["restart_required"],
+                "the racing PUT did not explain the multi_port restart: {}".format(put_payload),
+            )
+        race_session = session_paths(start_payload)
+        race_mode = "multi" if race_session["multi_port"] else "single"
+        assert_status_matches(race_mode, race_session)
+        send_session_traffic(race_session)
+        check(read_text(config) == multi, "the racing PUT did not persist the multi-port file")
+        stop_capture(daemon.socket_path)
+        race_meta = read_json(race_session["meta"])
+        check(race_meta["status"] == "finished", "the racing start session did not finish")
+        if race_mode == "single":
+            after_race = start_capture(daemon.socket_path)
+            after_session = session_paths(after_race)
+            check(after_session["multi_port"] is True, "the persisted multi-port file was not used")
+            assert_status_matches("multi", after_session)
+            stop_capture(daemon.socket_path)
+
         return {
             "reads": len(read_results),
             "reloads": len(reload_results),
             "puts": len(put_results),
             "simultaneous_start_codes": codes,
             "mixed_puts": len(mixed_results),
+            "external_edit_session_mode": first_mode,
+            "start_put_race_codes": [start_code, put_code],
+            "start_put_race_mode": race_mode,
             "final_file_bytes": os.path.getsize(config),
         }
     finally:
         daemon.stop()
         topology.destroy()
+        second.destroy()
 
 
 def scenario_resource_leaks(context):
@@ -775,7 +1067,10 @@ def scenario_error_paths(context):
             "missing interface created output files: {}".format(session_artifacts),
         )
 
-        # Missing output directory: 503 naming the directory, no partial file.
+        # Missing output directory: issue #30 requires the daemon preflight to
+        # return 400 invalid_config with the concrete path, not a worker 503.
+        # The daemon must not create the directory, spawn a worker, or leave a
+        # session file behind.
         bogus_dir = context.scratch_path("qa-no-such-dir")
         write_private_text(
             config_a,
@@ -787,12 +1082,19 @@ def scenario_error_paths(context):
             ),
         )
         status_code, payload = api_json(daemon_a.socket_path, "POST", API + "/capture/start")
-        error = check_error_response(status_code, payload, 503, "worker_unavailable")
+        error = check_error_response(status_code, payload, 400, "invalid_config")
         check(
-            "output directory" in error["message"] and "does not exist" in error["message"],
+            "output directory" in error["message"]
+            and bogus_dir in error["message"]
+            and "does not exist" in error["message"],
             "missing output directory error is unclear: {}".format(error["message"]),
         )
-        check(not os.path.exists(bogus_dir), "the failed start created the missing directory")
+        check(not os.path.exists(bogus_dir), "the rejected start created the missing directory")
+        missing_output_status = status(daemon_a.socket_path)
+        check(
+            missing_output_status["worker_pid"] is None,
+            "the rejected start spawned a worker",
+        )
 
         # Attach conflict: daemon B cannot steal the interface from daemon A.
         write_private_text(config_a, valid_a)
@@ -836,6 +1138,78 @@ def scenario_error_paths(context):
         # Daemon B can start after the owning capture released the interface.
         recovered_b = start_capture(daemon_b.socket_path)
         wait_worker_stable(daemon_b.socket_path, recovered_b["worker_pid"])
+        b_worker = recovered_b["worker_pid"]
+        b_session = recovered_b["session_id"]
+
+        # Issue #32: a legal HTTP body must not become an oversized control
+        # message after JSON escaping. 1.3 MiB of `"` characters stays under
+        # the 2 MiB raw HTTP limit but doubles to >2.6 MiB once JSON-escaped.
+        # The daemon must reject it with 400 invalid_config, leave the file
+        # byte-identical and keep the running capture untouched.
+        before_oversize = sha256_text(read_text(config_b))
+        escaped_config = "# " + ('"' * 1_300_000) + "\n" + valid_b
+        raw_bytes = len(escaped_config.encode("utf-8"))
+        check(
+            raw_bytes < MAX_HTTP_BODY,
+            "the #32 fixture is {} bytes, above the raw HTTP limit".format(raw_bytes),
+        )
+        check(
+            raw_bytes > 1_000_000,
+            "the #32 fixture is unexpectedly small ({} bytes)".format(raw_bytes),
+        )
+        status_code, headers, payload, raw = put_config(daemon_b.socket_path, escaped_config)
+        error = check_error_response(status_code, payload, 400, "invalid_config")
+        message = error["message"]
+        check(
+            "JSON escaping" in message,
+            "the JSON-escape rejection does not explain the cause: {}".format(message),
+        )
+        check(
+            "control-message limit" in message,
+            "the JSON-escape rejection does not name the control-message limit: {}".format(message),
+        )
+        check(
+            str(MAX_HTTP_BODY) in message,
+            "the JSON-escape rejection does not name the exact limit: {}".format(message),
+        )
+        check(
+            sha256_text(read_text(config_b)) == before_oversize,
+            "the JSON-escape rejection changed the configuration file",
+        )
+        still_oversize = status(daemon_b.socket_path)
+        check(
+            still_oversize["state"] == "running"
+            and still_oversize["worker_pid"] == b_worker
+            and still_oversize["session_id"] == b_session,
+            "the JSON-escape rejection disturbed the running capture: {}".format(still_oversize),
+        )
+
+        # The same 1.5 MiB comment volume without quote expansion is still a
+        # legal hot update and must not stop the worker.
+        normal_large = ("# " + "x" * 72 + "\n") * 20000 + valid_b
+        check(
+            len(normal_large.encode("utf-8")) < MAX_HTTP_BODY,
+            "the 1.5 MiB legal configuration fixture exceeds the raw HTTP limit",
+        )
+        status_code, headers, payload, raw = put_config(daemon_b.socket_path, normal_large)
+        check(
+            status_code == 200,
+            "a 1.5 MiB legal configuration returned HTTP {}: {}".format(status_code, raw[:500]),
+        )
+        check(
+            read_text(config_b) == normal_large,
+            "the 1.5 MiB legal configuration was not written verbatim",
+        )
+        still_large = status(daemon_b.socket_path)
+        check(
+            still_large["state"] == "running"
+            and still_large["worker_pid"] == b_worker
+            and still_large["session_id"] == b_session,
+            "the 1.5 MiB legal hot update disturbed the running capture: {}".format(still_large),
+        )
+        status_code, headers, payload, raw = put_config(daemon_b.socket_path, valid_b)
+        check(status_code == 200, "restoring the B configuration returned HTTP {}".format(status_code))
+        check(read_text(config_b) == valid_b, "the B configuration was not restored")
 
         # Malformed and oversized HTTP requests: JSON 400, daemon stays alive.
         malformed_cases = [
@@ -884,8 +1258,14 @@ def scenario_error_paths(context):
         check(read_text(config_b) == valid_b, "a malformed request changed the configuration")
         stop_capture(daemon_b.socket_path)
         return {
-            "startup_failures": ["missing-interface", "missing-output-directory", "xdp-attach-conflict"],
+            "startup_failures": [
+                "missing-interface:503",
+                "missing-output-directory:400",
+                "xdp-attach-conflict:503",
+            ],
             "worker_crash_recovered": True,
+            "json_escape_rejected": True,
+            "large_normal_hot_update": True,
             "malformed_requests": checked,
         }
     finally:

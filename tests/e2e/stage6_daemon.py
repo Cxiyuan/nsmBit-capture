@@ -1329,6 +1329,24 @@ def scenario_api_lifecycle(context):
             "recovery reused the crashed session id",
         )
         wait_worker_stable(daemon.socket_path, recovered["worker_pid"])
+        # #27 item 9: the next start repairs the previous session's stale
+        # `running` meta document. The crash snapshot was still observable
+        # before this start (checked above), so this is not a silent rewrite.
+        repaired_meta = read_json(first_session["meta"])
+        check(
+            repaired_meta["status"] == "finished",
+            "the stale crash meta was not finalised on the next start: {}".format(repaired_meta),
+        )
+        check(
+            repaired_meta["exit_reason"] == "error",
+            "the stale crash meta exit_reason is {!r}, expected error".format(
+                repaired_meta.get("exit_reason")
+            ),
+        )
+        check(
+            "did not finalise" in (repaired_meta.get("error") or ""),
+            "the repaired meta does not explain the abnormal exit: {}".format(repaired_meta),
+        )
         stopped = stop_capture(daemon.socket_path)
         assert_finished_session(stopped["session"]["meta"], stopped["session"]["stats"])
         status_code, payload = api_json(daemon.socket_path, "POST", API + "/capture/stop")
@@ -1415,12 +1433,55 @@ def scenario_api_lifecycle(context):
             "restart reused the previous session id",
         )
         stop_capture(daemon.socket_path)
+
+        # #27 item 7: a normal duration completion must be idle with no error,
+        # not `failed`. The worker exits 0 and the meta exit_reason is duration.
+        duration_text = base_config(
+            topology.host_if,
+            output,
+            stats_path=context.scratch_path("lifecycle-duration.stats.jsonl"),
+            duration=1,
+        )
+        status_code, headers, payload, raw = put_config(daemon.socket_path, duration_text)
+        check(
+            status_code == 200,
+            "duration=1 PUT returned HTTP {}: {}".format(status_code, raw[:500]),
+        )
+        check(read_text(config) == duration_text, "duration=1 was not persisted")
+        duration_started = start_capture(daemon.socket_path)
+        wait_until(
+            lambda: status(daemon.socket_path)["state"] == "idle",
+            20,
+            "daemon to report a natural duration completion as idle",
+        )
+        duration_final = status(daemon.socket_path)
+        check(duration_final["state"] == "idle", "duration completion is not idle: {}".format(duration_final))
+        check(
+            duration_final["last_error"] is None,
+            "a normal duration completion carries last_error {!r}".format(
+                duration_final["last_error"]
+            ),
+        )
+        check(
+            duration_final["worker_pid"] is None,
+            "duration completion left a worker pid",
+        )
+        duration_meta = read_json(duration_started["session"]["meta"])
+        check(
+            duration_meta["exit_reason"] == "duration",
+            "duration meta exit_reason is {!r}".format(duration_meta.get("exit_reason")),
+        )
+        assert_finished_session(
+            duration_started["session"]["meta"], duration_started["session"]["stats"]
+        )
         return {
             "first_session": first_session["session_id"],
             "crashed_state": crashed["state"],
             "timeout_state": "stopping",
             "single_instance": "refused",
             "restart_session": restarted["session_id"],
+            "duration_session": duration_started["session_id"],
+            "duration_final_state": duration_final["state"],
         }
     finally:
         daemon.stop()

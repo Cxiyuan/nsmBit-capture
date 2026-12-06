@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{api, ApiError, Daemon};
+use crate::stage1::control::MAX_MESSAGE_BYTES;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 // Kept equal to the control-channel message limit so every accepted
 // configuration body can be forwarded to the worker.
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = MAX_MESSAGE_BYTES;
 
 pub struct Request {
     pub method: String,

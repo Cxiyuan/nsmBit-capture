@@ -160,6 +160,7 @@ impl Effective {
                         "{label}: output must name a file, for example /var/tmp/mirror0.pcapng"
                     )));
                 }
+                validate_output_target(&port.output, &label)?;
                 let snaplen = port.snaplen.or(file.snaplen).unwrap_or(DEFAULT_SNAPLEN);
                 if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
                     return Err(usage(format!(
@@ -223,6 +224,7 @@ impl Effective {
                 "output must name a file, for example /var/tmp/mirror0.pcapng",
             ));
         }
+        validate_output_target(&output, "config")?;
 
         let snaplen = file.snaplen.unwrap_or(DEFAULT_SNAPLEN);
         if !(MIN_SNAPLEN..=MAX_SNAPLEN).contains(&snaplen) {
@@ -331,6 +333,28 @@ fn artifact_key(path: &Path) -> PathBuf {
     }
 }
 
+fn validate_output_target(path: &Path, label: &str) -> Result<(), ProbeError> {
+    if path.is_dir() {
+        return Err(usage(format!(
+            "{label}: output {} is a directory; pass a pcapng file path",
+            path.display()
+        )));
+    }
+    config::ensure_writable_target(path, "output")
+        .map_err(|error| usage(format!("{label}: {error}")))
+}
+
+fn validate_stats_target(path: &Path, label: &str) -> Result<(), ProbeError> {
+    if path.is_dir() {
+        return Err(usage(format!(
+            "{label}: stats_path {} is a directory; pass a file path",
+            path.display()
+        )));
+    }
+    config::ensure_writable_target(path, "stats")
+        .map_err(|error| usage(format!("{label}: {error}")))
+}
+
 fn resolve_stats_path(
     stats: Option<bool>,
     stats_path: &Option<PathBuf>,
@@ -356,6 +380,7 @@ fn resolve_stats_path(
                  .meta.json path"
             )));
         }
+        validate_stats_target(path, label)?;
     }
     Ok((enabled, path))
 }
