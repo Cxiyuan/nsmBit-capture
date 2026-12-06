@@ -56,6 +56,13 @@ pub struct FileConfig {
     pub reserve_size: Option<String>,
     /// Ring buffer capacity: `"64MB"` (default) or `"128MB"` (maximum).
     pub ring_buffer: Option<String>,
+    /// Memory hard limit in MiB; mutually exclusive with
+    /// `memory_limit_fraction`.
+    pub memory_limit_mib: Option<u64>,
+    /// Memory hard limit as a fraction of MemTotal (default 0.25).
+    pub memory_limit_fraction: Option<f64>,
+    /// Optional aggregate multi-port ring budget override in MiB.
+    pub ring_budget_mib: Option<u64>,
     /// Enable (`true`) or disable (`false`) the `.stats.jsonl` event stream.
     pub stats: Option<bool>,
     /// `.stats.jsonl` path; required when `stats` is enabled.

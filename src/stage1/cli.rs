@@ -104,11 +104,23 @@ EXIT CODES
   5  disk full / resource limit reached / write failure
   6  internal error (the program still tried to finalise files and metadata)
 
+MEMORY BUDGET
+  `memory_limit_mib = N` or `memory_limit_fraction = F` (mutually exclusive;
+  default fraction 0.25 of MemTotal). The resolved limit must be at least
+  256 MiB and not above MemTotal. RSS above the limit stops safely with exit 5
+  and `resource_limit`, after finalising pcapng/meta/stats.
+  Multi-port ring budget = (memory_limit - 128 MiB fixed overhead -
+  engines x 80 MiB) x 50%, compared with the sum of the per-port rings;
+  `ring_budget_mib` is an optional aggregate override within the memory limit.
+  Per-port ring buffer is 64 MiB default / 128 MiB maximum.
+  Startup and --check-config print memory_limit_bytes, engine_count,
+  ring_budget_bytes and ring_buffer_bytes.
+
 LIMITS
-  memory 512 MiB, ring buffer 64 MiB default and 128 MiB maximum, capture
-  duration 1 hour maximum, single pcapng file 10 GiB default. At least 20 GiB
-  or 10% of the output filesystem (whichever is larger) is kept free for the
-  engine, frontend and system; stop safely when the reserve is reached.
+  ring buffer 64 MiB default and 128 MiB maximum, capture duration 1 hour
+  maximum, single pcapng file 10 GiB default. At least 20 GiB or 10% of the
+  output filesystem (whichever is larger) is kept free for the engine,
+  frontend and system; stop safely when the reserve is reached.
 
 Files are created owner-only (0600).";
 
@@ -205,6 +217,20 @@ pub struct CaptureArgs {
         value_parser = parse_ring_buffer
     )]
     pub ring_buffer: u32,
+
+    /// Memory hard limit in MiB (mutually exclusive with
+    /// --memory-limit-fraction).
+    #[arg(long, value_name = "MIB", conflicts_with = "memory_limit_fraction")]
+    pub memory_limit_mib: Option<u64>,
+
+    /// Memory hard limit as a fraction of MemTotal (default 0.25).
+    #[arg(long, value_name = "FRACTION", conflicts_with = "memory_limit_mib")]
+    pub memory_limit_fraction: Option<f64>,
+
+    /// Aggregate multi-port ring budget override in MiB, within the memory
+    /// limit.
+    #[arg(long, value_name = "MIB")]
+    pub ring_budget_mib: Option<u64>,
 
     /// Free space to keep for the engine/frontend/system. Defaults to 20 GiB
     /// or 10% of the output filesystem, whichever is larger. 0 disables the

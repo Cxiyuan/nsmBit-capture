@@ -66,6 +66,9 @@ pub struct Effective {
     pub stats_interval: Duration,
     pub stats_enabled: bool,
     pub stats: Option<PathBuf>,
+    pub memory_limit_bytes: u64,
+    pub memory_limit_source: &'static str,
+    pub ring_budget_override: Option<u64>,
     pub filter: Option<PacketFilter>,
     pub veth: Option<VethPlan>,
     /// All ports of this configuration. A single-port file yields one entry.
@@ -112,6 +115,12 @@ impl Effective {
         }
 
         let veth = VethPlan::from_file(Some(file))?;
+        let memory_limit = limits::resolve_memory_limit(
+            file.memory_limit_mib,
+            file.memory_limit_fraction,
+        )?;
+        let ring_budget_override =
+            limits::resolve_ring_budget_override(file.ring_budget_mib, memory_limit.bytes)?;
 
         if let Some(ports) = file.capture.as_ref() {
             if ports.is_empty() {
@@ -190,7 +199,12 @@ impl Effective {
                 });
             }
 
-            validate_multi_session_paths(&effective_ports)?;
+            validate_multi_session_paths(
+                &effective_ports,
+                memory_limit.bytes,
+                ring_budget_override,
+                veth.as_ref().map_or(0, |plan| plan.engines.len()),
+            )?;
 
             let first = effective_ports[0].clone();
             return Ok(Self {
@@ -204,6 +218,9 @@ impl Effective {
                 stats_interval: Duration::from_secs(stats_interval_seconds),
                 stats_enabled: first.stats_enabled,
                 stats: first.stats,
+                memory_limit_bytes: memory_limit.bytes,
+                memory_limit_source: memory_limit.source,
+                ring_budget_override,
                 filter: None,
                 veth,
                 ports: effective_ports,
@@ -264,6 +281,9 @@ impl Effective {
             stats_interval: Duration::from_secs(stats_interval_seconds),
             stats_enabled,
             stats: stats.clone(),
+            memory_limit_bytes: memory_limit.bytes,
+            memory_limit_source: memory_limit.source,
+            ring_budget_override,
             filter,
             veth,
             ports: vec![EffectivePort {
@@ -279,7 +299,12 @@ impl Effective {
     }
 }
 
-fn validate_multi_session_paths(ports: &[EffectivePort]) -> Result<(), ProbeError> {
+fn validate_multi_session_paths(
+    ports: &[EffectivePort],
+    memory_limit_bytes: u64,
+    ring_budget_override: Option<u64>,
+    engine_count: usize,
+) -> Result<(), ProbeError> {
     let mut ring_total = 0u64;
     let mut artifacts: HashMap<PathBuf, (String, String)> = HashMap::new();
     for (index, port) in ports.iter().enumerate() {
@@ -309,13 +334,19 @@ fn validate_multi_session_paths(ports: &[EffectivePort]) -> Result<(), ProbeErro
         }
         ring_total = ring_total.saturating_add(u64::from(port.ring_buffer));
     }
-    if ring_total > limits::MULTI_RING_BUDGET_BYTES {
+    let ring_budget = limits::ring_budget_cap(
+        memory_limit_bytes,
+        engine_count,
+        ring_budget_override,
+    );
+    if ring_total > ring_budget {
         return Err(usage(format!(
-            "the aggregate ring buffer across {} ports is {} but the multi-port budget is {}; \
-             lower `ring_buffer` per port (64MB/128MB) or use fewer ports",
+            "the aggregate ring buffer across {} ports is {} but the memory/engine-derived \
+             budget is {}; lower `ring_buffer` per port, raise `memory_limit_mib`/\
+             `memory_limit_fraction`, or set a higher `ring_budget_mib` within the memory limit",
             ports.len(),
             limits::format_bytes(ring_total),
-            limits::format_bytes(limits::MULTI_RING_BUDGET_BYTES)
+            limits::format_bytes(ring_budget)
         )));
     }
     Ok(())
@@ -403,6 +434,8 @@ pub struct Baseline {
     pub mtu_check: bool,
     pub stats_enabled: bool,
     pub stats: Option<PathBuf>,
+    pub memory_limit_bytes: u64,
+    pub ring_budget_override: Option<u64>,
     pub multi_port: bool,
 }
 
@@ -435,6 +468,8 @@ impl Baseline {
             mtu_check,
             stats_enabled: effective.stats_enabled,
             stats: effective.stats.clone(),
+            memory_limit_bytes: effective.memory_limit_bytes,
+            ring_budget_override: effective.ring_budget_override,
             multi_port: effective.multi_port,
         }
     }
@@ -458,6 +493,12 @@ impl Baseline {
         }
         if self.stats != candidate.stats || self.stats_enabled != candidate.stats_enabled {
             fields.push("stats_path");
+        }
+        if self.memory_limit_bytes != candidate.memory_limit_bytes {
+            fields.push("memory_limit");
+        }
+        if self.ring_budget_override != candidate.ring_budget_override {
+            fields.push("ring_budget");
         }
         if self.multi_port != candidate.multi_port {
             fields.push("multi_port");

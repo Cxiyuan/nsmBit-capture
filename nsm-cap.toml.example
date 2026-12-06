@@ -63,6 +63,21 @@ reserve_size = "20GB"
 # processes and is the hard upper bound.
 ring_buffer = "64MB"
 
+# Memory hard limit. Choose at most one:
+#   memory_limit_mib = 2048          (explicit MiB)
+#   memory_limit_fraction = 0.25     (fraction of MemTotal; this is the default)
+# Setting both is a configuration error. The resolved limit must be at least
+# 256 MiB and must not exceed MemTotal. When RSS exceeds it, capture stops
+# safely with exit 5 and resource_limit after finalising pcapng/meta/stats.
+#memory_limit_mib = 2048
+#memory_limit_fraction = 0.25
+
+# Optional aggregate multi-port ring budget override, in MiB. It must be
+# positive and must not exceed the resolved memory limit. Without it the budget
+# is derived from memory_limit, the number of engine queues and the per-port
+# rings: max(0, memory_limit - 128 MiB - engines*80 MiB) * 50%.
+#ring_budget_mib = 880
+
 # Structured .stats.jsonl event stream for the analysis engine.
 # Foreground `nsm-cap capture`: stats = true requires stats_path.
 # nsm-capd: stats = true without stats_path derives
@@ -159,10 +174,12 @@ stats_interval = 5
 #
 # Each port writes independent pcapng/meta/stats files and has its own ring
 # buffer. Duplicate interfaces and overlapping paths are rejected. The sum of
-# all ring buffers is limited to 192MB (for example 128MB+64MB or 3 x 64MB);
-# 2 x 128MB would exceed the 512MiB process limit because each ring is
-# resident roughly twice. The process still stops safely if resident memory
-# exceeds 512 MiB or CPU stays above two cores.
+# all ring buffers is checked against the memory/engine-derived ring budget
+# (see memory_limit_mib/memory_limit_fraction/ring_budget_mib above); it is
+# rejected, not silently truncated, when the sum is too large. Per-port ring
+# buffers remain 64MB (default) / 128MB (maximum). The process still stops
+# safely when resident memory exceeds the configured memory limit or CPU stays
+# above two cores.
 #
 # Do not combine [[capture]] with --iface/--output/--filter/--stats-json on
 # the command line; those options would be ambiguous.

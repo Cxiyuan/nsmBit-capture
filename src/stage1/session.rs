@@ -37,7 +37,7 @@ use super::RingBufferObject;
 use crate::backend::aya_backend::AyaBackend;
 use crate::capture::{
     check_interface, check_kernel, install_signal_handlers, monotonic_timestamp_ns,
-    request_graceful_stop, request_resource_stop, require_root, resource_stop_kind,
+    request_graceful_stop, require_root, resource_stop_kind,
     set_parent_death_signal, stop_requested, wall_clock_offset_ns, POLL_SLICE, STOP_KIND_CPU,
     STOP_KIND_DISK, STOP_KIND_MEMORY,
 };
@@ -63,15 +63,16 @@ struct Config {
     snaplen: u32,
     filter: Option<PacketFilter>,
     ring_buffer_bytes: u32,
+    memory_limit_bytes: u64,
+    memory_limit_source: &'static str,
+    ring_budget_override: Option<u64>,
+    /// Number of engine queues (veth delivery paths) known for this run.
+    engine_count: usize,
+    /// Aggregate multi-port ring budget cap (memory/engines/override based).
+    ring_budget_bytes: u64,
     reserve_size: Option<u64>,
     stats_interval: Duration,
     set_promisc: bool,
-    /// True when this session is one port of a multi-port run.
-    ///
-    /// Multi-port RSS breaches must use the same `resource_limit` contract as
-    /// the aggregate monitor; the single-port path keeps its stage-1
-    /// `error` contract (covered by the stage-1 RSS test).
-    multi_port: bool,
     /// Session identifier written to `.meta.json`/`.stats.jsonl`. The
     /// foreground CLI generates a random UUID; `nsm-capd` passes the identifier
     /// that is also part of the session file names.
@@ -84,7 +85,7 @@ enum ExitReason {
     Duration,
     FileSize,
     DiskFull,
-    /// Aggregate memory or CPU budget crossed while capturing several ports.
+    /// Configured memory or CPU budget crossed; capture stops safely.
     ResourceLimit,
     Error,
 }
@@ -208,7 +209,12 @@ fn run_inner(
         }
     }
 
-    let config = build_config(&args, explicit, file.as_ref())?;
+    let mut config = build_config(&args, explicit, file.as_ref())?;
+    let engine_count = veth_plan.as_ref().map_or(0, |plan| plan.engines.len());
+    config.engine_count = engine_count;
+    // A single-port session has one ring; the aggregate multi-port budget is
+    // enforced in `session::multi`. Report the actual ring as its budget.
+    config.ring_budget_bytes = u64::from(config.ring_buffer_bytes);
 
     // `--check-config` validates the effective configuration (file + command
     // line) without privileges, an interface lookup or XDP attach, and without
@@ -379,6 +385,24 @@ fn build_config(
         }
     };
 
+    // CLI memory options, when present, replace the file's pair as a set so a
+    // CLI MiB value never silently combines with a file fraction.
+    let cli_memory = args.memory_limit_mib.is_some() || args.memory_limit_fraction.is_some();
+    let (memory_mib, memory_fraction) = if cli_memory {
+        (args.memory_limit_mib, args.memory_limit_fraction)
+    } else {
+        (
+            file.and_then(|file| file.memory_limit_mib),
+            file.and_then(|file| file.memory_limit_fraction),
+        )
+    };
+    let memory_limit = limits::resolve_memory_limit(memory_mib, memory_fraction)?;
+    let ring_budget_override = limits::resolve_ring_budget_override(
+        args.ring_budget_mib
+            .or_else(|| file.and_then(|file| file.ring_budget_mib)),
+        memory_limit.bytes,
+    )?;
+
     let stats_interval = if explicit.stats_interval {
         args.stats_interval
     } else {
@@ -462,10 +486,14 @@ fn build_config(
         snaplen,
         filter,
         ring_buffer_bytes,
+        memory_limit_bytes: memory_limit.bytes,
+        memory_limit_source: memory_limit.source,
+        ring_budget_override,
+        engine_count: 0,
+        ring_budget_bytes: 0,
         reserve_size,
         stats_interval: Duration::from_secs(stats_interval),
         set_promisc: !args.no_promisc,
-        multi_port: false,
         session_id,
     })
 }
@@ -608,7 +636,8 @@ fn print_check_ok(config: &Config, veth: Option<&VethPlan>) {
         .unwrap_or_else(|| "off".to_string());
     println!(
         "config_ok iface={} output={} snaplen={} duration_seconds={} max_file_size={} \
-         ring_buffer_bytes={} reserve_size={reserve} stats_jsonl={stats_jsonl} \
+         ring_buffer_bytes={} memory_limit_bytes={} memory_limit_source={} engine_count={} \
+         ring_budget_bytes={} reserve_size={reserve} stats_jsonl={stats_jsonl} \
          stats_interval_seconds={} filter={filter} veth={veth} promisc={}",
         config.iface,
         config.output.display(),
@@ -616,6 +645,10 @@ fn print_check_ok(config: &Config, veth: Option<&VethPlan>) {
         config.duration.as_secs(),
         config.max_file_size,
         config.ring_buffer_bytes,
+        config.memory_limit_bytes,
+        config.memory_limit_source,
+        config.engine_count,
+        config.ring_budget_bytes,
         config.stats_interval.as_secs(),
         if config.set_promisc { "on" } else { "off" }
     );
@@ -1363,25 +1396,15 @@ fn capture_loop(
             }
 
             if let Some(rss) = limits::read_rss_bytes() {
-                if rss > limits::MEMORY_LIMIT_BYTES {
-                    let message = format!(
-                        "resident memory {} exceeds the {} hard limit",
+                if rss > config.memory_limit_bytes {
+                    eprintln!(
+                        "warning: resident memory {} exceeds the configured hard limit {} \
+                         ({}); stopping safely with resource_limit",
                         limits::format_bytes(rss),
-                        limits::format_bytes(limits::MEMORY_LIMIT_BYTES)
+                        limits::format_bytes(config.memory_limit_bytes),
+                        config.memory_limit_source
                     );
-                    if config.multi_port {
-                        // Multi-port: use the same resource_limit contract as
-                        // the aggregate monitor instead of a generic error.
-                        // Stopping all ports is requested so every port
-                        // finalises with the same reason.
-                        eprintln!("warning: {message}; stopping all capture ports safely");
-                        request_resource_stop(STOP_KIND_MEMORY);
-                        return Ok(LoopEnd::Stopped(ExitReason::ResourceLimit));
-                    }
-                    // Single-port keeps the stage-1 contract: an explanatory
-                    // error and `exit_reason: error` (covered by the rss-guard
-                    // test). Changing it would be a separate contract change.
-                    return Err(io_error(format!("{message}; stopping the capture")));
+                    return Ok(LoopEnd::Stopped(ExitReason::ResourceLimit));
                 }
             }
         }
@@ -1649,12 +1672,18 @@ fn print_startup(config: &Config, ifindex: u32, mode: Mode, promisc: bool, kerne
         .unwrap_or_else(|| "none".to_string());
     println!(
         "backend=aya mode={} interface={} ifindex={ifindex} kernel={kernel} promisc={} \
-         snaplen={} ring_buffer_bytes={} mtu={mtu} filter={filter} drops={kernel_drops} output={}",
+         snaplen={} ring_buffer_bytes={} memory_limit_bytes={} memory_limit_source={} \
+         engine_count={} ring_budget_bytes={} mtu={mtu} filter={filter} drops={kernel_drops} \
+         output={}",
         mode.as_str(),
         config.iface,
         if promisc { "on" } else { "off" },
         config.snaplen,
         config.ring_buffer_bytes,
+        config.memory_limit_bytes,
+        config.memory_limit_source,
+        config.engine_count,
+        config.ring_budget_bytes,
         config.output.display()
     );
 }
