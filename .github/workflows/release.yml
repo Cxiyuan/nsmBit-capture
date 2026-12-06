@@ -1,0 +1,232 @@
+name: Release validation (Ubuntu 26.04)
+
+# Manual only.
+#
+# This job builds the nsm-cap Debian package on the user-provided Ubuntu 26.04
+# self-hosted runner, installs it, exercises the installed binaries on a real
+# veth/XDP pair, and uninstalls/reinstalls it. It must never run for
+# `pull_request` (no untrusted code on a privileged runner) and it uses no
+# secrets. A tag trigger is intentionally not enabled until the runner is
+# registered and the release process is approved.
+#
+# Required runner labels: self-hosted, linux, x64, ubuntu-26.04
+# Runner requirements: Ubuntu 26.04 amd64, Linux >= 5.18, passwordless sudo (or
+# root), veth/netns/XDP capability, network access to apt/crates.io.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ubuntu-26.04-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deb-release-validation:
+    name: deb build/install (ubuntu-26.04)
+    runs-on: [self-hosted, linux, x64, ubuntu-26.04]
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Preflight (Ubuntu 26.04, kernel, sudo, required tools)
+        run: |
+          set -euo pipefail
+          umask 077
+          echo "host=$(hostname)"
+          echo "user=$(id -un) uid=$(id -u)"
+          . /etc/os-release
+          echo "os=${PRETTY_NAME:-unknown} id=${ID:-unknown} version=${VERSION_ID:-unknown}"
+          if [ "${ID:-}" != "ubuntu" ]; then
+            echo "::error::This workflow must run on Ubuntu 26.04; found ID='${ID:-}'."
+            exit 1
+          fi
+          if [ "${VERSION_ID:-}" != "26.04" ]; then
+            echo "::error::This workflow must run on Ubuntu 26.04; found VERSION_ID='${VERSION_ID:-}'."
+            exit 1
+          fi
+          kernel="$(uname -r)"
+          kernel_base="${kernel%%-*}"
+          major="${kernel_base%%.*}"
+          rest="${kernel_base#*.}"
+          minor="${rest%%.*}"
+          if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 18 ]; }; then
+            echo "::error::Linux >= 5.18 is required for XDP; found kernel ${kernel}."
+            exit 1
+          fi
+          if [ "$(id -u)" -ne 0 ]; then
+            sudo -n true
+          fi
+          for tool in git dpkg; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::required tool '$tool' is not installed"
+              exit 1
+            fi
+          done
+          echo "kernel=${kernel}"
+          echo "nproc=$(nproc)"
+          df -h "$RUNNER_TEMP"
+
+      - name: Install build dependencies from debian/control
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            debhelper build-essential cargo rustc clang libc6-dev \
+            iproute2 procps tcpdump python3
+          echo "rustc: $(rustc --version)"
+          echo "cargo: $(cargo --version)"
+          echo "clang: $(clang --version)"
+          for package in rustc cargo; do
+            version="$(dpkg-query -W -f='${Version}' "$package")"
+            echo "$package dpkg version: $version"
+            if ! dpkg --compare-versions "$version" ge 1.87; then
+              echo "::error::$package $version does not satisfy debian/control Build-Depends (>= 1.87); fix the packaging dependency instead of bypassing it."
+              exit 1
+            fi
+          done
+          clang_version="$(dpkg-query -W -f='${Version}' clang)"
+          if ! dpkg --compare-versions "$clang_version" ge 14; then
+            echo "::error::clang $clang_version does not satisfy debian/control Build-Depends (>= 14)"
+            exit 1
+          fi
+          for tool in ip python3 dpkg-deb dpkg-buildpackage dpkg-checkbuilddeps dpkg-query ss sysctl tcpdump ldd; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::required tool '$tool' is not installed"
+              exit 1
+            fi
+          done
+
+      - name: Build the Debian package
+        run: |
+          set -euo pipefail
+          umask 077
+          artifacts="$GITHUB_WORKSPACE/artifacts/release-26.04"
+          build_root="$RUNNER_TEMP/nsm-cap-release/build"
+          deb_out="$RUNNER_TEMP/nsm-cap-release/deb"
+          mkdir -p "$artifacts" "$build_root" "$deb_out"
+          rm -rf "$build_root/nsm-cap-1.0.0"
+          mkdir -p "$build_root/nsm-cap-1.0.0"
+          git archive HEAD | tar -x -C "$build_root/nsm-cap-1.0.0"
+          cd "$build_root/nsm-cap-1.0.0"
+          test -x debian/rules
+          dpkg-checkbuilddeps 2>&1 | tee "$artifacts/dpkg-checkbuilddeps.log"
+          dpkg-buildpackage -b -us -uc 2>&1 | tee "$artifacts/dpkg-buildpackage.log"
+          deb="$build_root/nsm-cap_1.0.0_amd64.deb"
+          test -s "$deb"
+          cp "$deb" "$deb_out/nsm-cap_1.0.0_amd64.deb"
+          cd "$deb_out"
+          sha256sum nsm-cap_1.0.0_amd64.deb > nsm-cap_1.0.0_amd64.deb.sha256
+          sha256sum -c nsm-cap_1.0.0_amd64.deb.sha256
+          ls -l "$deb_out"
+
+      - name: Verify deb metadata, dependencies and contents
+        run: |
+          set -euo pipefail
+          umask 077
+          artifacts="$GITHUB_WORKSPACE/artifacts/release-26.04"
+          deb="$RUNNER_TEMP/nsm-cap-release/deb/nsm-cap_1.0.0_amd64.deb"
+          test -s "$deb"
+          dpkg-deb -I "$deb" | tee "$artifacts/dpkg-deb-info.txt"
+          dpkg-deb -c "$deb" | tee "$artifacts/dpkg-deb-contents.txt"
+
+          package="$(dpkg-deb -f "$deb" Package)"
+          version="$(dpkg-deb -f "$deb" Version)"
+          architecture="$(dpkg-deb -f "$deb" Architecture)"
+          depends="$(dpkg-deb -f "$deb" Depends)"
+          test "$package" = "nsm-cap"
+          test "$version" = "1.0.0"
+          test "$architecture" = "amd64"
+          case "$depends" in
+            *libc6*) ;;
+            *)
+              echo "::error::the package Depends must include libc6 (got '$depends')"
+              exit 1
+              ;;
+          esac
+          for forbidden in libelf zlib libclang; do
+            case "$depends" in
+              *"$forbidden"*)
+                echo "::error::the default package must not depend on '$forbidden' (got '$depends')"
+                exit 1
+                ;;
+            esac
+          done
+
+          expected="$RUNNER_TEMP/expected-contents.txt"
+          actual="$RUNNER_TEMP/actual-contents.txt"
+          cat > "$expected" <<'EOF'
+./etc/nsm-cap/nsm-cap.toml.example
+./usr/bin/nsm-cap
+./usr/bin/nsm-capd
+./usr/bin/nsmbit
+./usr/bin/nsmbit-probe
+./usr/share/doc/nsm-cap/LICENSE
+./usr/share/doc/nsm-cap/NOTICE
+./usr/share/doc/nsm-cap/README
+./usr/share/doc/nsm-cap/USAGE
+./usr/share/doc/nsm-cap/changelog.gz
+./usr/share/doc/nsm-cap/copyright
+EOF
+          dpkg-deb --fsys-tarfile "$deb" | tar -tf - | grep -v '/$' | LC_ALL=C sort > "$actual"
+          LC_ALL=C sort -o "$expected" "$expected"
+          diff -u "$expected" "$actual"
+
+          control_tar="$RUNNER_TEMP/nsm-cap-control.tar"
+          dpkg-deb --ctrl-tarfile "$deb" > "$control_tar"
+          for script in preinst postinst prerm postrm; do
+            if tar -tf "$control_tar" | grep -Eq "^(\./)?${script}$"; then
+              echo "::error::package must not ship maintainer script $script (no auto-start/no service)"
+              exit 1
+            fi
+          done
+          echo "deb metadata, dependency and content checks passed"
+
+      - name: Install deb, version, nsm-capd, veth capture, API, uninstall/reinstall
+        run: |
+          set -euo pipefail
+          umask 077
+          artifacts="$GITHUB_WORKSPACE/artifacts/release-26.04"
+          deb="$RUNNER_TEMP/nsm-cap-release/deb/nsm-cap_1.0.0_amd64.deb"
+          if [ "$(id -u)" -eq 0 ]; then
+            python3 tests/qa/ubuntu_26_04_release.py \
+              --deb "$deb" \
+              --artifacts "$artifacts" 2>&1 | tee "$artifacts/release-runtime.log"
+          else
+            sudo --preserve-env=PATH python3 tests/qa/ubuntu_26_04_release.py \
+              --deb "$deb" \
+              --artifacts "$artifacts" 2>&1 | tee "$artifacts/release-runtime.log"
+          fi
+
+      - name: Upload deb package and SHA256
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsm-cap-deb-ubuntu-26.04
+          path: ${{ runner.temp }}/nsm-cap-release/deb/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload release validation evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: release-ubuntu-26.04
+          artifacts-dir: artifacts/release-26.04
+          log-file: artifacts/release-26.04/release-runtime.log
+          artifact-path: |
+            artifacts/release-26.04/
