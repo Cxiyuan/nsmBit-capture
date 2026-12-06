@@ -28,8 +28,9 @@ Scenarios:
   file-size    `--max-file-size` stop: exit 0, reason=file_size, file size is
                not exceeded and the peer still receives every original frame.
   ring-sizes   64 MB and 128 MB ring buffers start, report the exact capacity
-               and capture a frame; the 128 MB capture stays below the 512 MiB
-               RSS hard limit, and 256 MB is rejected before startup (exit 2).
+               and capture a frame; the 128 MB capture stays below the
+               configured memory limit (default 25% of MemTotal), and 256 MB
+               is rejected before startup (exit 2).
   ring-overflow
                SIGSTOP the consumer, fill the 64 MB ring with jumbo frames,
                resume and stop: kernel drops are counted and
@@ -40,8 +41,10 @@ Scenarios:
   disk-reserve controlled 16 MiB tmpfs: the default 20 GiB reserve refuses to
                start (exit 5), a 4 MiB reserve starts, and crossing a 6 MiB
                reserve stops safely with exit_reason=disk_full.
-  rss-guard    test-only LD_PRELOAD allocator raises RSS above 512 MiB; the
-               real guard stops the capture with exit 5 and a clear message.
+  rss-guard    explicitly configures memory_limit_mib=512 and a test-only
+               LD_PRELOAD allocator raises RSS above it; the real guard stops
+               the capture with exit 5, exit_reason=resource_limit, and
+               finalised pcapng/meta/stats.
   throughput   functional throughput record only (pps/captured/drops) on veth.
                Non-representative of 1G or a real NIC; no pass threshold and no
                gate.
@@ -121,13 +124,18 @@ IPV6_DST_TEXT = "2001:db8::2"
 
 RING_64 = 64 * 1024 * 1024
 RING_128 = 128 * 1024 * 1024
+MIB = 1024 * 1024
+# The RSS-guard scenario explicitly configures a 512 MiB limit so the test-only
+# 600 MiB pressure fixture crosses it; the product default is 25% of MemTotal.
 MEMORY_LIMIT_MIB = 512
+MIN_MEMORY_LIMIT_MIB = 256
 
 # Filled from `nsmbit --version` in main(); the `.meta.json` contract (02 §4.2)
 # requires the field to match the binary that wrote it.
 TOOL_VERSION = None
 EXIT_REASONS = (
-    "completed", "signal", "duration", "file_size", "disk_full", "error",
+    "completed", "signal", "duration", "file_size", "disk_full",
+    "resource_limit", "error",
 )
 
 
@@ -208,7 +216,9 @@ def probe_tool_version(binary):
     return match.group(1)
 
 
-def startup_fields(capture, iface, snaplen, ring_buffer_bytes, expect_promisc=True):
+def startup_fields(capture, iface, snaplen, ring_buffer_bytes, expect_promisc=True,
+                   expected_memory_limit_bytes=None, expected_engine_count=None,
+                   expected_ring_budget_bytes=None):
     startup = capture.wait_startup(30)
     fields = parse_fields(startup)
     check(fields.get("backend") == "aya", "startup backend is not aya: {}".format(startup))
@@ -228,6 +238,35 @@ def startup_fields(capture, iface, snaplen, ring_buffer_bytes, expect_promisc=Tr
     check(fields.get("ring_buffer_bytes") == str(ring_buffer_bytes),
           "startup ring_buffer_bytes is {!r}, expected {}: {}".format(
               fields.get("ring_buffer_bytes"), ring_buffer_bytes, startup))
+    check(fields.get("memory_limit_bytes", "").isdigit(),
+          "startup memory_limit_bytes is not numeric: {}".format(startup))
+    check(int(fields["memory_limit_bytes"]) >= MIN_MEMORY_LIMIT_MIB * MIB,
+          "startup memory_limit_bytes is below the safety minimum: {}".format(startup))
+    check(fields.get("memory_limit_source") in (
+              "memory_limit_mib",
+              "memory_limit_fraction",
+              "memory_limit_fraction(default)"),
+          "startup memory_limit_source is unknown: {}".format(startup))
+    check(fields.get("engine_count", "").isdigit(),
+          "startup engine_count is not numeric: {}".format(startup))
+    check(fields.get("ring_budget_bytes", "").isdigit(),
+          "startup ring_budget_bytes is not numeric: {}".format(startup))
+    check(int(fields["ring_budget_bytes"]) > 0,
+          "startup ring_budget_bytes is not positive: {}".format(startup))
+    if expected_memory_limit_bytes is not None:
+        check(fields["memory_limit_bytes"] == str(expected_memory_limit_bytes),
+              "startup memory_limit_bytes is {!r}, expected {}: {}".format(
+                  fields["memory_limit_bytes"], expected_memory_limit_bytes,
+                  startup))
+    if expected_engine_count is not None:
+        check(fields["engine_count"] == str(expected_engine_count),
+              "startup engine_count is {!r}, expected {}: {}".format(
+                  fields["engine_count"], expected_engine_count, startup))
+    if expected_ring_budget_bytes is not None:
+        check(fields["ring_budget_bytes"] == str(expected_ring_budget_bytes),
+              "startup ring_budget_bytes is {!r}, expected {}: {}".format(
+                  fields["ring_budget_bytes"], expected_ring_budget_bytes,
+                  startup))
     check(fields.get("drops", "").isdigit() or fields.get("drops") == "unknown",
           "startup drops is not a number or unknown: {}".format(startup))
     if expect_promisc:
@@ -257,6 +296,14 @@ def process_rss_mib(pid):
         if line.startswith("VmRSS:"):
             return int(line.split()[1]) / 1024.0
     return None
+
+
+def default_memory_limit_bytes():
+    """The product default: 25% of MemTotal, truncated to whole bytes."""
+    for line in read_text("/proc/meminfo").splitlines():
+        if line.startswith("MemTotal:"):
+            return (int(line.split()[1]) * 1024) // 4
+    raise Failure("/proc/meminfo has no MemTotal entry")
 
 
 def read_events(path, tolerant=False):
@@ -1476,20 +1523,29 @@ def scenario_ring_sizes(context):
                 "ring-{}.log".format(label), duration=3, ring_buffer=label,
             )
             fields = startup_fields(
-                capture, topology.host_if, 9000, ring_bytes
+                capture, topology.host_if, 9000, ring_bytes,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=ring_bytes,
             )
+            check(int(fields["memory_limit_bytes"]) == default_memory_limit_bytes(),
+                  "ring {}: startup memory_limit_bytes is {!r}, expected the "
+                  "default 25% of MemTotal {}".format(
+                      label, fields["memory_limit_bytes"],
+                      default_memory_limit_bytes()))
             # Measure RSS about one second after startup, once the ring is
-            # mapped and the capture loop is running. The product hard limit is
-            # 512 MiB, so the 128 MB ring must stay below it in reality rather
-            # than by construction.
+            # mapped and the capture loop is running. The configured limit is
+            # resolved from MemTotal (25% by default); the 128 MB ring must
+            # stay below that real limit rather than by construction.
             time.sleep(1.0)
             rss_mib = process_rss_mib(capture.pid)
+            memory_limit_mib = int(fields["memory_limit_bytes"]) // MIB
             check(rss_mib is not None,
                   "ring {}: VmRSS is unavailable for pid {}".format(
                       label, capture.pid))
-            check(rss_mib < MEMORY_LIMIT_MIB,
-                  "ring {}: startup RSS {:.1f} MiB exceeds the {} MiB hard limit".format(
-                      label, rss_mib, MEMORY_LIMIT_MIB))
+            check(rss_mib < memory_limit_mib,
+                  "ring {}: startup RSS {:.1f} MiB exceeds the {} MiB "
+                  "configured hard limit".format(
+                      label, rss_mib, memory_limit_mib))
             send_raw_in_namespace(context, topology, frame_path)
             receiver_code = receiver.wait(60)
             check(receiver_code == 0,
@@ -1520,7 +1576,8 @@ def scenario_ring_sizes(context):
                 "ring": label,
                 "bytes": ring_bytes,
                 "startup_rss_mib": rss_mib,
-                "memory_limit_mib": MEMORY_LIMIT_MIB,
+                "memory_limit_mib": memory_limit_mib,
+                "memory_limit_source": fields["memory_limit_source"],
             })
             capture = None
             receiver = None
@@ -1870,35 +1927,83 @@ def scenario_rss_guard(context):
     try:
         topology.create()
         output = context.art("rss.pcapng")
+        stats = context.art("rss.stats.jsonl")
+        config_path = context.art("rss.toml")
+        # D-072: the hard limit is configurable. Configure 512 MiB explicitly
+        # so the 600 MiB pressure fixture crosses the real guard, and keep a
+        # stats journal to prove pcapng/meta/stats all finalise on the stop.
+        config_text = (
+            "iface = {}\n"
+            "output = {}\n"
+            "duration = 30\n"
+            "snaplen = 9000\n"
+            "reserve_size = \"0\"\n"
+            "stats = true\n"
+            "stats_path = {}\n"
+            "memory_limit_mib = {}\n"
+        ).format(
+            json.dumps(topology.host_if), json.dumps(output),
+            json.dumps(stats), MEMORY_LIMIT_MIB,
+        )
+        write_bytes(config_path, config_text.encode("utf-8"))
         env = os.environ.copy()
         env["LD_PRELOAD"] = context.rss_preload
         env["NSMBIT_RSS_PRESSURE"] = "1"
-        capture = start_capture(
-            context, topology.host_if, output, "rss.log",
-            duration=30, env=env,
+        capture = CaptureProcess(
+            context, ["--config", config_path],
+            context.art("rss.log"), env=env,
         )
-        fields = startup_fields(capture, topology.host_if, 9000, RING_64)
+        fields = startup_fields(
+            capture, topology.host_if, 9000, RING_64,
+            expected_memory_limit_bytes=MEMORY_LIMIT_MIB * MIB,
+            expected_engine_count=0,
+            expected_ring_budget_bytes=RING_64,
+        )
         code = capture.wait(30)
         log = capture.log()
         check(code == 5, "rss-guard capture exited {}, expected 5:\n{}".format(code, log))
         lowered = log.lower()
         check("resident memory" in lowered,
               "rss-guard did not report resident memory:\n{}".format(log))
-        check("512" in lowered and "hard limit" in lowered,
-              "rss-guard did not report the 512 MiB hard limit:\n{}".format(log))
+        check("configured hard limit" in lowered,
+              "rss-guard did not name the configured hard limit:\n{}".format(
+                  log))
+        check("512.0 MiB" in log and "memory_limit_mib" in log,
+              "rss-guard did not report the configured 512 MiB limit and its "
+              "source:\n{}".format(log))
+        check("resource_limit" in lowered,
+              "rss-guard did not name the resource_limit outcome:\n{}".format(
+                  log))
         meta = assert_final_meta(
-            meta_path(output), 0, "error", fields["mode"],
-            topology.host_if, expected_ring_bytes=RING_64, expect_error=True,
+            meta_path(output), 0, "resource_limit", fields["mode"],
+            topology.host_if, expected_ring_bytes=RING_64,
+            expect_error=False,
         )
-        check("resident memory" in (meta.get("error") or "").lower(),
-              "meta error does not explain the memory stop: {!r}".format(meta.get("error")))
+        check(meta["exit_reason"] == "resource_limit",
+              "rss-guard meta exit_reason is {!r}, expected "
+              "resource_limit".format(meta.get("exit_reason")))
+        check(meta.get("error") is None,
+              "rss-guard clean resource stop carries error {!r}".format(
+                  meta.get("error")))
+        info = parse_pcapng(output)
+        check(info["has_shb"],
+              "rss-guard pcapng is not finalised after the safe stop")
+        events = assert_stats_events(
+            stats, meta, "resource_limit", 0, require_stats_event=False,
+            expect_error=False)
+        check(events[-1].get("exit_reason") == "resource_limit",
+              "rss-guard stats stop exit_reason is {!r}".format(
+                  events[-1].get("exit_reason")))
         assert_clean_interface(topology, "rss-guard")
-        check(RSS_BYTES > 512 * 1024 * 1024, "internal error: RSS fixture is too small")
+        check(RSS_BYTES > MEMORY_LIMIT_MIB * MIB,
+              "internal error: RSS fixture is too small")
         return {
             "exit": code,
             "exit_reason": meta["exit_reason"],
-            "memory_limit_mib": 512,
+            "memory_limit_mib": MEMORY_LIMIT_MIB,
+            "memory_limit_source": fields["memory_limit_source"],
             "fixture_rss_mib": RSS_BYTES // (1024 * 1024),
+            "stats_finalised": True,
             "message_matched": True,
         }
     finally:

@@ -25,8 +25,10 @@ use nsmbit_probe::stage1::cli::{CaptureArgs, Cli, Command};
 use nsmbit_probe::stage1::filter::PacketFilter;
 use nsmbit_probe::stage1::journal::StatsJournal;
 use nsmbit_probe::stage1::limits::{
-    default_reserve_bytes, format_bytes, parse_byte_size, read_rss_bytes, MEMORY_LIMIT_BYTES,
-    RESERVE_MIN_BYTES,
+    default_reserve_bytes, format_bytes, parse_byte_size, read_rss_bytes, resolve_memory_limit,
+    resolve_ring_budget_override, ring_budget_cap, total_memory_bytes, DEFAULT_MEMORY_FRACTION,
+    MAX_MEMORY_LIMIT_BYTES, MEMORY_LIMIT_BYTES, MIB, MIN_MEMORY_LIMIT_BYTES, RESERVE_MIN_BYTES,
+    RING_BUDGET_FRACTION, RING_FIXED_OVERHEAD_BYTES, RING_PER_ENGINE_RESERVE_BYTES,
 };
 use nsmbit_probe::stage1::meta::{CaptureStats, SessionInfo};
 use nsmbit_probe::stage1::SCHEMA_VERSION;
@@ -609,9 +611,13 @@ fn byte_size_parser_uses_powers_of_1024() {
 }
 
 #[test]
-fn disk_reserve_and_memory_limit_match_the_product_budget() {
+fn disk_reserve_and_legacy_memory_constant_match_the_product_budget() {
     assert_eq!(RESERVE_MIN_BYTES, 20 * 1024 * 1024 * 1024);
+    // D-072 keeps this constant only as the legacy stage-1 marker; the runtime
+    // limit is resolved from MemTotal or an explicit configuration value.
     assert_eq!(MEMORY_LIMIT_BYTES, 512 * 1024 * 1024);
+    assert_eq!(DEFAULT_MEMORY_FRACTION, 0.25);
+    assert_eq!(MIN_MEMORY_LIMIT_BYTES, 256 * MIB);
 
     assert_eq!(
         default_reserve_bytes(100 * 1024 * 1024 * 1024),
@@ -631,9 +637,92 @@ fn disk_reserve_and_memory_limit_match_the_product_budget() {
 
     let rss = read_rss_bytes().expect("/proc/self/status must expose VmRSS on Linux");
     assert!(rss > 0, "the test process has a resident set");
+}
+
+#[test]
+fn memory_budget_and_derived_ring_budget_follow_d072() {
+    assert_eq!(RING_FIXED_OVERHEAD_BYTES, 128 * MIB);
+    assert_eq!(RING_PER_ENGINE_RESERVE_BYTES, 80 * MIB);
+    assert_eq!(RING_BUDGET_FRACTION, 0.5);
+    assert_eq!(MAX_MEMORY_LIMIT_BYTES, 1024 * 1024 * MIB);
+
+    let total = total_memory_bytes().expect("/proc/meminfo must expose MemTotal");
+
+    let default = resolve_memory_limit(None, None).expect("default fraction is valid");
+    assert_eq!(
+        default.bytes,
+        (total as f64 * DEFAULT_MEMORY_FRACTION) as u64,
+        "default is 25% of MemTotal"
+    );
+    assert_eq!(default.source, "memory_limit_fraction(default)");
+
+    let explicit = resolve_memory_limit(Some(2048), None).expect("2048 MiB is valid");
+    assert_eq!(explicit.bytes, 2048 * MIB);
+    assert_eq!(explicit.source, "memory_limit_mib");
+
+    let fraction = resolve_memory_limit(None, Some(0.5)).expect("0.5 is valid");
+    assert_eq!(fraction.bytes, (total as f64 * 0.5) as u64);
+    assert_eq!(fraction.source, "memory_limit_fraction");
+
+    let explicit_default_fraction =
+        resolve_memory_limit(None, Some(DEFAULT_MEMORY_FRACTION)).expect("explicit 0.25 is valid");
+    assert_eq!(explicit_default_fraction.bytes, default.bytes);
+    assert_eq!(
+        explicit_default_fraction.source, "memory_limit_fraction",
+        "spelling out 0.25 is still an explicit source, not the unset default"
+    );
+
     assert!(
-        rss < MEMORY_LIMIT_BYTES,
-        "the test process itself must be below the 512 MiB guard"
+        resolve_memory_limit(Some(2048), Some(0.25)).is_err(),
+        "memory_limit_mib and memory_limit_fraction are mutually exclusive"
+    );
+    for bad in [
+        0.0,
+        -0.1,
+        1.0001,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(
+            resolve_memory_limit(None, Some(bad)).is_err(),
+            "fraction {bad} must be rejected"
+        );
+    }
+    assert!(resolve_memory_limit(Some(MIN_MEMORY_LIMIT_BYTES / MIB - 1), None).is_err());
+    assert_eq!(
+        resolve_memory_limit(Some(MIN_MEMORY_LIMIT_BYTES / MIB), None)
+            .expect("the safety minimum is accepted")
+            .bytes,
+        MIN_MEMORY_LIMIT_BYTES
+    );
+    assert!(
+        resolve_memory_limit(Some(total / MIB + 1), None).is_err(),
+        "a limit above MemTotal must be rejected"
+    );
+
+    // D-072 worked examples, plus the exact formula used by --check-config.
+    assert_eq!(ring_budget_cap(2048 * MIB, 2, None), 880 * MIB);
+    assert_eq!(ring_budget_cap(4096 * MIB, 2, None), 1904 * MIB);
+    assert_eq!(ring_budget_cap(1024 * MIB, 0, None), 448 * MIB);
+    assert_eq!(ring_budget_cap(1024 * MIB, 2, None), 368 * MIB);
+    assert_eq!(ring_budget_cap(1024 * MIB, 3, None), 328 * MIB);
+    assert_eq!(
+        ring_budget_cap(MIN_MEMORY_LIMIT_BYTES, 2, None),
+        0,
+        "the fixed overhead consumes the whole safety minimum"
+    );
+    assert_eq!(ring_budget_cap(1024 * MIB, 2, Some(192 * MIB)), 192 * MIB);
+
+    assert_eq!(
+        resolve_ring_budget_override(None, 1024 * MIB).unwrap(),
+        None
+    );
+    assert!(resolve_ring_budget_override(Some(0), 1024 * MIB).is_err());
+    assert!(resolve_ring_budget_override(Some(1025), 1024 * MIB).is_err());
+    assert_eq!(
+        resolve_ring_budget_override(Some(192), 1024 * MIB).unwrap(),
+        Some(192 * MIB)
     );
 }
 
