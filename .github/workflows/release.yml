@@ -73,7 +73,7 @@ jobs:
               shift
               local output
               if ! output="$(sudo -n "$@" 2>&1)"; then
-                echo "::error::passwordless sudo is required for ${label}; got: ${output}. Configure NOPASSWD or run the runner as root; do not bypass."
+                echo "::error::passwordless sudo is required for ${label}; got: ${output}. Configure NOPASSWD for the runner user (for example: $(id -un) ALL=(ALL) NOPASSWD: /usr/bin/apt-get, /usr/bin/python3, /usr/bin/chown) or run the runner as root; do not bypass."
                 exit 1
               fi
             }

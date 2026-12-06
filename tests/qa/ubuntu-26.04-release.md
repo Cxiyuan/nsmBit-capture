@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v0.4（2026-12-06） |
-| 状态 | **首次执行失败，待重跑**：runner `nsm-cap-2604` 已 online；run 47653708165 在 preflight 因 `sudo` 需要密码失败（不是 cargo/rustc 缺失）。26.04 仍未验证通过 |
+| 文档版本 | v0.5（2026-12-06） |
+| 状态 | **preflight 两次失败（sudo 未配置 NOPASSWD），待 runner 配置后重跑**：runner `nsm-cap-2604` 已 online；run 47653708165/47655669997 均未进入构建。26.04 仍未验证通过 |
 | 所有者 | tester |
 | 关联 | PR #38（已合并到 main `0ea2cff`）；本修复走新的 CI PR；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
 | 工作流 | `.github/workflows/release.yml`，名称 `Release validation (Ubuntu 26.04)` |
@@ -19,12 +19,27 @@
 
 ## 0.1 首次执行记录
 
-- run: 47653708165（main `0ea2cff`）
+- run 47653708165（main `0ea2cff`）
 - 失败步骤：Preflight
 - 关键日志：`sudo: interactive authentication is required`
 - 根因：runner 用户 `runner` 在 sudo 组，但 sudo 需要密码；workflow 无法交互输入密码。runner 在 sudo 组不等于 passwordless sudo。
-- 需要的环境修复：为 runner 配置 `NOPASSWD`（至少覆盖 workflow 实际使用的 `apt-get`、`python3`、`chown`），或让 self-hosted runner 以 root 运行。
 - 修复后仍需重跑完整 release workflow；不能跳过 Preflight 或弱化权限检查。
+
+## 0.2 修复后重跑记录
+
+- run 47655669997（branch `ci/release-preflight-order`，workflow `075ed61`）
+- Preflight 仍失败，关键日志：`passwordless sudo is required for apt-get; got: sudo: interactive authentication is required`
+- 说明：工作流已把 Preflight 改为实际探测 `apt-get`/`python3`/`chown`，并已把构建工具检查移到 `apt-get install` 之后；当前阻塞是 runner 的 sudo 策略，不是工具顺序。
+- 需要的环境修复（在 26.04 runner 上由管理员执行）：
+  ```bash
+  # 例：只授权 workflow 实际使用的命令；隔离 runner 也可用 NOPASSWD: ALL
+  echo 'runner ALL=(ALL) NOPASSWD: /usr/bin/apt-get, /usr/bin/python3, /usr/bin/chown' \
+    | sudo tee /etc/sudoers.d/nsm-cap-release
+  sudo chmod 0440 /etc/sudoers.d/nsm-cap-release
+  sudo visudo -c
+  sudo -u runner sudo -n apt-get --version   # 应返回 0
+  ```
+- 配置后重新触发；若 `apt-get install` 后 `rustc < 1.87`，Verify build tools 会明确失败，仍需开发/产品决定依赖策略。
 
 ## 1. 前置条件
 
@@ -337,8 +352,8 @@ workflow run 的 artifacts：
 
 ## 9. 当前结论
 
-- 26.04 发布/安装验证：**首次执行失败，待重跑**。
-- run 47653708165 在 Preflight 失败（`sudo: interactive authentication is required`），没有进入构建/安装；没有成功的 26.04 deb 安装结果。
+- 26.04 发布/安装验证：**preflight 失败，待 runner 配置 NOPASSWD 后重跑**。
+- run 47653708165 和 47655669997 均在 Preflight 失败（sudo 需要密码），没有进入构建/安装；没有 26.04 deb 产物或安装结果。
 - 修复后必须在真实 26.04 runner 上完整跑绿；在跑绿前，不得对外声明“已支持 Ubuntu 26.04”“deb 已验证”“可发布”。
 
 ## 10. 变更记录
@@ -349,3 +364,4 @@ workflow run 的 artifacts：
 | v0.2 | 2026-12-06 | 修正 conffile 语义：`/etc/nsm-cap/nsm-cap.toml.example` 由 debhelper 注册为 conffile，`dpkg -r` 保留、只有 `dpkg --purge` 删除；workflow 增加 conffiles 包内容检查；脚本/文档同步；LICENSES 检查对齐开发最新四个文件 |
 | v0.3 | 2026-12-06 | 首次 dispatch/tag 前硬化：`LICENSES/` 改为强制存在并精确四个文件，缺失即红；`actions/checkout`/`actions/upload-artifact` 固定 commit SHA；release workflow 与 `upload-e2e-artifacts` 兼容 root/无 sudo，非 root 权限失败仍红 |
 | v0.4 | 2026-12-06 | 首次 26.04 run 47653708165 因 sudo 需要密码失败后修正执行顺序：Preflight 只检查 OS/内核/passwordless sudo/curl/tar/git/python3；构建工具在 apt-get install 后由独立 “Verify build tools” 检查；记录 sudo 组不等于 passwordless sudo，需 NOPASSWD 或 root |
+| v0.5 | 2026-12-06 | 修复后 run 47655669997 仍在 Preflight 失败：`passwordless sudo is required for apt-get`；补记 sudoers NOPASSWD 配置示例和验证命令；明确当前阻塞为 runner sudo 策略，构建工具顺序已修复但尚未进入构建 |
