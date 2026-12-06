@@ -124,7 +124,8 @@ jobs:
         run: cargo build --locked --bin nsm-cap --bin nsm-capd
 
       # Eight start/stop sessions with live traffic: worker fds, threads and
-      # RSS must stay flat and under the 512 MiB hard limit, stopped workers
+      # RSS must stay flat and under the explicitly configured 512 MiB test
+      # limit (product default is 25% of MemTotal, D-072), stopped workers
       # must not linger, and the daemon's fd count must not grow per session.
       - name: Run resource leak checks
         run: |

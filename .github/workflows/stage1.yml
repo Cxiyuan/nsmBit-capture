@@ -219,10 +219,10 @@ jobs:
       - name: Install build dependencies
         uses: ./.github/actions/setup-probe-env
 
-      # Resource limits and the 512 MiB RSS guard apply to the shipped
-      # (release) binary, so this job measures the production artifact rather
-      # than the larger debug build. The CLI/filter/capture jobs still exercise
-      # the debug binary for faster feedback.
+      # Resource limits and the configurable RSS guard (D-072) apply to the
+      # shipped (release) binary, so this job measures the production artifact
+      # rather than the larger debug build. The CLI/filter/capture jobs still
+      # exercise the debug binary for faster feedback.
       - name: Build release nsmbit
         run: cargo build --release --locked --bin nsmbit
 

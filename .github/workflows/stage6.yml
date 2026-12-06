@@ -445,9 +445,10 @@ jobs:
 
       # A valid `[[capture]]` multi-port TOML must start through the daemon API
       # with independent per-port files/traffic/stats, and duplicate
-      # output/stats paths or an aggregate ring above 192 MB must be a concrete
-      # 400 from the daemon precheck (not a 503). The check is not weakened or
-      # skipped: a failure is a product blocker.
+      # output/stats paths, invalid memory-limit combinations or an aggregate
+      # ring above the memory/engine-derived budget must be a concrete 400 from
+      # the daemon precheck (not a 503). The check is not weakened or skipped:
+      # a failure is a product blocker.
       - name: Run multi-port API start check
         run: |
           set -o pipefail

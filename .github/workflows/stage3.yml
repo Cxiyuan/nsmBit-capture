@@ -40,9 +40,12 @@ jobs:
 
       # Runs as the unprivileged runner user. Every case is --check-config
       # only: no XDP, no interface lookup, no root, no capture artefacts.
-      # Covers the multi-port matrix, the 192MB aggregate ring budget and the
-      # P2 #5 stats_path symlink/directory/FIFO/non-writable regressions.
-      - name: Run multi-port config and P2 #5 matrix
+      # Covers the multi-port matrix, the D-072 memory limit (default 25% of
+      # MemTotal, explicit mib/fraction, invalid combinations) and the
+      # memory/engine-derived ring budget (0/2/3 engines, ring_budget_mib
+      # override), plus the P2 #5 stats_path symlink/directory/FIFO/
+      # non-writable regressions.
+      - name: Run multi-port config, memory budget and P2 #5 matrix
         run: |
           set -o pipefail
           umask 077
@@ -159,12 +162,14 @@ jobs:
             tests/e2e/cpu_pressure.c
 
       # Accepted aggregate ring configurations must really start (128+64 and
-      # 3x64 = 192MB) with RSS below 512 MiB; 2x128MB is rejected by the config
-      # job. RSS over the hard limit must stop all ports with exit 5; CPU over
-      # the two-core budget must stop all ports with exit_reason=resource_limit.
-      # P2 #11 keeps both accepted configurations under sustained traffic for
-      # several seconds and records the RSS peak/headroom; a peak at or above
-      # 85% of 512 MiB is flagged in the log and results.json, never hidden.
+      # 3x64 = 192MB at the test-configured 512 MiB memory limit) with RSS
+      # below that configured limit; 2x128MB is rejected by the config job.
+      # RSS over the configured limit must stop all ports with exit 5 and
+      # exit_reason=resource_limit; CPU over the two-core budget must stop all
+      # ports with exit_reason=resource_limit. P2 #11 keeps both accepted
+      # configurations under sustained traffic for several seconds and records
+      # the RSS peak/headroom; a peak at or above 85% of the 512 MiB test
+      # limit is flagged in the log and results.json, never hidden.
       # ring-budget-start runs here with the release binary and in stage3-multi
       # with the debug binary, so both peaks are reported.
       - name: Run ring-budget, aggregate RSS, sustained RSS and CPU scenarios

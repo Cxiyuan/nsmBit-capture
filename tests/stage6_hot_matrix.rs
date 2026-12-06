@@ -608,3 +608,76 @@ stats = false
         "spelling out stats = false when stats is already off is not a restart"
     );
 }
+
+#[test]
+fn memory_and_ring_budget_are_restart_classified() {
+    // D-072: the memory hard limit and the aggregate ring budget are fixed when
+    // the worker starts (the RSS guard and ring mappings are bound to them), so
+    // changing either must appear as restart_required instead of being
+    // silently ignored by a hot reload.
+    let memory_base = r#"
+iface = "eth0"
+output = "/var/tmp/base.pcapng"
+snaplen = 1500
+duration = 60
+max_file_size = "1GB"
+reserve_size = "0"
+ring_buffer = "64MB"
+stats_interval = 1
+filter = "port=80"
+memory_limit_mib = 1024
+"#;
+    let memory_changed = r#"
+iface = "eth0"
+output = "/var/tmp/base.pcapng"
+snaplen = 1500
+duration = 60
+max_file_size = "1GB"
+reserve_size = "0"
+ring_buffer = "64MB"
+stats_interval = 1
+filter = "port=80"
+memory_limit_mib = 2048
+"#;
+    let ring_budget_changed = r#"
+iface = "eth0"
+output = "/var/tmp/base.pcapng"
+snaplen = 1500
+duration = 60
+max_file_size = "1GB"
+reserve_size = "0"
+ring_buffer = "64MB"
+stats_interval = 1
+filter = "port=80"
+memory_limit_mib = 1024
+ring_budget_mib = 192
+"#;
+    let default_fraction_spelled_out = r#"
+iface = "eth0"
+output = "/var/tmp/base.pcapng"
+snaplen = 1500
+duration = 60
+max_file_size = "1GB"
+reserve_size = "0"
+ring_buffer = "64MB"
+stats_interval = 1
+filter = "port=80"
+memory_limit_fraction = 0.25
+"#;
+
+    assert_eq!(
+        restart_fields(memory_base, memory_changed),
+        vec!["memory_limit"],
+        "changing the memory hard limit requires a restart"
+    );
+    assert_eq!(
+        restart_fields(memory_base, ring_budget_changed),
+        vec!["ring_budget"],
+        "changing the aggregate ring budget override requires a restart"
+    );
+    assert_eq!(
+        restart_fields(USERS_FILTER_BASE, default_fraction_spelled_out),
+        Vec::<&str>::new(),
+        "spelling out the default 0.25 fraction is not a restart"
+    );
+}

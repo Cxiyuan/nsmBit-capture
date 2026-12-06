@@ -16,7 +16,13 @@ Coverage:
     --iface/--output/--filter/--stats-json/--no-filter/--no-stats mixed with a
     multi-port file; empty capture array; missing/unknown table keys;
   * the aggregate ring budget: 2x128MB rejected, 128MB+64MB and 3x64MB
-    accepted (192MB), per-port ring sizes reported;
+    accepted (192MB at the 512 MiB test budget), per-port ring sizes
+    reported;
+  * D-072 memory budget: default 25% of MemTotal, explicit
+    memory_limit_mib/memory_limit_fraction, both-set/invalid/below-256MiB/
+    above-MemTotal rejection, ring_budget_mib bounds, and the ring budget
+    derived from the memory limit and engine count (0/2/3 engines); the
+    derived budget is rejected, never silently truncated;
   * P2 #5 regression: stats_path that is a symlink, a directory, a FIFO or an
     existing non-writable regular file is exit 2; a normal existing stats file
     is config_ok and is not truncated or modified;
@@ -75,7 +81,41 @@ def toml_value(value):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        # TOML floats need a decimal point; repr(0.25) is already valid.
+        return repr(value)
     return toml_string(value)
+
+
+MIB = 1024 * 1024
+MIN_MEMORY_LIMIT_MIB = 256
+DEFAULT_MEMORY_FRACTION = 0.25
+LEGACY_TEST_MEMORY_MIB = 512
+
+
+def total_memory_bytes():
+    with open("/proc/meminfo", "r", encoding="ascii") as handle:
+        for line in handle:
+            if line.startswith("MemTotal:"):
+                kib = int(line.split()[1])
+                return kib * 1024
+    raise Failure("/proc/meminfo has no MemTotal entry")
+
+
+def expected_memory_bytes(fraction):
+    # Mirrors the product's `(MemTotal as f64 * fraction) as u64` truncation.
+    return int(total_memory_bytes() * fraction)
+
+
+def expected_ring_budget_bytes(memory_limit_bytes, engine_count,
+                               override_mib=None):
+    if override_mib is not None:
+        return override_mib * MIB
+    available = (memory_limit_bytes - 128 * MIB
+                 - engine_count * 80 * MIB)
+    if available < 0:
+        available = 0
+    return int(available * 0.5)
 
 
 def write_config(workspace, name, text):
@@ -164,7 +204,9 @@ def parse_ok_lines(stdout):
     return lines
 
 
-def assert_multi_ok(stdout, expected_ports, expected_total):
+def assert_multi_ok(stdout, expected_ports, expected_total,
+                    expected_memory_limit_bytes=None, expected_engine_count=None,
+                    expected_ring_budget_bytes=None):
     lines = parse_ok_lines(stdout)
     check(len(lines) == expected_ports + 1,
           "expected {} per-port config_ok lines plus one aggregate line, "
@@ -182,6 +224,23 @@ def assert_multi_ok(stdout, expected_ports, expected_total):
           "aggregate ring_buffer_bytes_total is {!r}, expected {}:\n{}".format(
               aggregate.get("ring_buffer_bytes_total"), expected_total,
               stdout))
+    if expected_memory_limit_bytes is not None:
+        check(aggregate.get("memory_limit_bytes")
+              == str(expected_memory_limit_bytes),
+              "aggregate memory_limit_bytes is {!r}, expected {}:\n"
+              "{}".format(aggregate.get("memory_limit_bytes"),
+                          expected_memory_limit_bytes, stdout))
+    if expected_engine_count is not None:
+        check(aggregate.get("engine_count") == str(expected_engine_count),
+              "aggregate engine_count is {!r}, expected {}:\n{}".format(
+                  aggregate.get("engine_count"), expected_engine_count,
+                  stdout))
+    if expected_ring_budget_bytes is not None:
+        check(aggregate.get("ring_budget_bytes")
+              == str(expected_ring_budget_bytes),
+              "aggregate ring_budget_bytes is {!r}, expected {}:\n"
+              "{}".format(aggregate.get("ring_budget_bytes"),
+                          expected_ring_budget_bytes, stdout))
     for index, fields in enumerate(port_lines):
         check(fields.get("iface"),
               "per-port config_ok line {} has no iface: {}".format(
@@ -189,6 +248,28 @@ def assert_multi_ok(stdout, expected_ports, expected_total):
         check(fields.get("output"),
               "per-port config_ok line {} has no output: {}".format(
                   index, fields))
+        for key in ("memory_limit_bytes", "engine_count",
+                    "ring_budget_bytes", "ring_buffer_bytes"):
+            check(fields.get(key, "").isdigit(),
+                  "per-port config_ok line {} has no numeric {}: {}".format(
+                      index, key, fields))
+        if expected_memory_limit_bytes is not None:
+            check(fields.get("memory_limit_bytes")
+                  == str(expected_memory_limit_bytes),
+                  "port {} memory_limit_bytes is {!r}, expected {}".format(
+                      index, fields.get("memory_limit_bytes"),
+                      expected_memory_limit_bytes))
+        if expected_engine_count is not None:
+            check(fields.get("engine_count") == str(expected_engine_count),
+                  "port {} engine_count is {!r}, expected {}".format(
+                      index, fields.get("engine_count"),
+                      expected_engine_count))
+        if expected_ring_budget_bytes is not None:
+            check(fields.get("ring_budget_bytes")
+                  == str(expected_ring_budget_bytes),
+                  "port {} ring_budget_bytes is {!r}, expected {}".format(
+                      index, fields.get("ring_budget_bytes"),
+                      expected_ring_budget_bytes))
     return port_lines, aggregate
 
 
@@ -304,10 +385,17 @@ def main():
             "duration": 60,
             "reserve_size": "0",
             "stats_interval": 1,
+            # 512 MiB is above the 256 MiB safety minimum and makes the
+            # no-engine ring budget (512 - 128) * 50% = 192 MiB, the historical
+            # documented ceiling. The derived-budget cases below vary it.
+            "memory_limit_mib": LEGACY_TEST_MEMORY_MIB,
         }
+        multi_memory = LEGACY_TEST_MEMORY_MIB * MIB
+        multi_budget = 192 * MIB
 
         # ---------------------------------------------------------------
-        # Help documents the multi-port surface.
+        # Help documents the configurable memory budget and the derived ring
+        # budget, and no longer claims a fixed 512 MiB / 192 MB hard limit.
         # ---------------------------------------------------------------
         record(
             "multi-help",
@@ -316,7 +404,14 @@ def main():
             stdout_contains=[
                 "MULTI-INTERFACE",
                 "[[capture]]",
-                "192MB",
+                "MEMORY BUDGET",
+                "memory_limit_mib",
+                "memory_limit_fraction",
+                "ring_budget_mib",
+                "MemTotal",
+                "memory_limit_bytes",
+                "engine_count",
+                "ring_budget_bytes",
                 "shutdown_drops",
                 "interface missing",
             ],
@@ -338,7 +433,10 @@ def main():
         check_config(
             "two-port-valid", two,
             ok_assert=lambda stdout: assert_multi_ok(
-                stdout, 2, 2 * 64 * 1024 * 1024),
+                stdout, 2, 2 * 64 * 1024 * 1024,
+                expected_memory_limit_bytes=multi_memory,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=2 * 64 * MIB),
             outputs=[out0, out1],
         )
 
@@ -359,7 +457,10 @@ def main():
         check_config(
             "three-port-valid", three,
             ok_assert=lambda stdout: assert_multi_ok(
-                stdout, 3, 3 * 64 * 1024 * 1024),
+                stdout, 3, 3 * 64 * 1024 * 1024,
+                expected_memory_limit_bytes=multi_memory,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=multi_budget),
             outputs=[out2a, out2b, out2c],
         )
 
@@ -382,7 +483,10 @@ def main():
 
         def assert_overrides(stdout):
             lines, aggregate = assert_multi_ok(
-                stdout, 2, 192 * 1024 * 1024)
+                stdout, 2, 192 * 1024 * 1024,
+                expected_memory_limit_bytes=multi_memory,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=multi_budget)
             check(lines[0].get("snaplen") == "9000",
                   "port 1 snaplen is {!r}, expected the per-port 9000".format(
                       lines[0].get("snaplen")))
@@ -425,7 +529,10 @@ def main():
         check_config(
             "multi-stats-existing-files", stats_config,
             ok_assert=lambda stdout: assert_multi_ok(
-                stdout, 2, 2 * 64 * 1024 * 1024),
+                stdout, 2, 2 * 64 * 1024 * 1024,
+                expected_memory_limit_bytes=multi_memory,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=2 * 64 * MIB),
             outputs=[keep0, keep1],
         )
         check(open(stats0, "r", encoding="utf-8").read()
@@ -569,7 +676,8 @@ def main():
         )
         check_config(
             "ring-2x128-rejected", ring_2x128, 2,
-            stderr_contains=["aggregate ring buffer", "192"],
+            stderr_contains=["aggregate ring buffer", "192",
+                             "memory/engine-derived"],
             outputs=ring_outputs,
         )
 
@@ -590,7 +698,10 @@ def main():
         check_config(
             "ring-128-plus-64", ring_mix,
             ok_assert=lambda stdout: assert_multi_ok(
-                stdout, 2, 192 * 1024 * 1024),
+                stdout, 2, 192 * 1024 * 1024,
+                expected_memory_limit_bytes=multi_memory,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=multi_budget),
             outputs=mix_outputs,
         )
 
@@ -612,8 +723,402 @@ def main():
         check_config(
             "ring-3x64", ring_3x64,
             ok_assert=lambda stdout: assert_multi_ok(
-                stdout, 3, 192 * 1024 * 1024),
+                stdout, 3, 192 * 1024 * 1024,
+                expected_memory_limit_bytes=multi_memory,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=multi_budget),
             outputs=three_outputs,
+        )
+
+        # ---------------------------------------------------------------
+        # D-072: configurable memory budget. Single-port --check-config runs
+        # resolve the same effective limit the capture process uses, so the
+        # default fraction, explicit values and every rejected combination are
+        # observable without root or an interface.
+        # ---------------------------------------------------------------
+        budget_output = os.path.join(workspace, "budget-single.pcapng")
+
+        def single_ok_fields(stdout):
+            lines = parse_ok_lines(stdout)
+            check(len(lines) == 1,
+                  "expected one single-port config_ok line, got {}:\n"
+                  "{}".format(len(lines), stdout))
+            return lines[0]
+
+        def assert_single_budget(stdout, memory_bytes, source):
+            fields = single_ok_fields(stdout)
+            check(fields.get("memory_limit_bytes") == str(memory_bytes),
+                  "memory_limit_bytes is {!r}, expected {}:\n{}".format(
+                      fields.get("memory_limit_bytes"), memory_bytes, stdout))
+            check(fields.get("memory_limit_source") == source,
+                  "memory_limit_source is {!r}, expected {!r}:\n{}".format(
+                      fields.get("memory_limit_source"), source, stdout))
+            check(fields.get("engine_count") == "0",
+                  "single-port engine_count is {!r}, expected 0:\n{}".format(
+                      fields.get("engine_count"), stdout))
+            check(fields.get("ring_budget_bytes")
+                  == fields.get("ring_buffer_bytes"),
+                  "single-port ring_budget_bytes {!r} differs from its actual "
+                  "ring {!r}:\n{}".format(
+                      fields.get("ring_budget_bytes"),
+                      fields.get("ring_buffer_bytes"), stdout))
+            return fields
+
+        default_memory = expected_memory_bytes(DEFAULT_MEMORY_FRACTION)
+        default_budget_config = write_config(
+            workspace, "memory-default", single_toml(budget_output))
+        check_config(
+            "memory-default-fraction", default_budget_config, 0,
+            ok_assert=lambda stdout: assert_single_budget(
+                stdout, default_memory, "memory_limit_fraction(default)"),
+            outputs=[budget_output],
+        )
+
+        mib_config = write_config(
+            workspace, "memory-mib",
+            single_toml(budget_output, "memory_limit_mib = 1024\n"))
+        check_config(
+            "memory-explicit-mib", mib_config, 0,
+            ok_assert=lambda stdout: assert_single_budget(
+                stdout, 1024 * MIB, "memory_limit_mib"),
+            outputs=[budget_output],
+        )
+
+        fraction_config = write_config(
+            workspace, "memory-fraction",
+            single_toml(budget_output, "memory_limit_fraction = 0.5\n"))
+        check_config(
+            "memory-explicit-fraction", fraction_config, 0,
+            ok_assert=lambda stdout: assert_single_budget(
+                stdout, expected_memory_bytes(0.5), "memory_limit_fraction"),
+            outputs=[budget_output],
+        )
+
+        # D-072/4fb63c6+f9149a7: spelling out 0.25 explicitly is still an
+        # explicit source, distinct from the unset default.
+        explicit_default_fraction = write_config(
+            workspace, "memory-fraction-default-explicit",
+            single_toml(budget_output, "memory_limit_fraction = 0.25\n"))
+        check_config(
+            "memory-explicit-default-fraction", explicit_default_fraction, 0,
+            ok_assert=lambda stdout: assert_single_budget(
+                stdout, expected_memory_bytes(0.25), "memory_limit_fraction"),
+            outputs=[budget_output],
+        )
+
+        minimum_config = write_config(
+            workspace, "memory-minimum",
+            single_toml(budget_output, "memory_limit_mib = 256\n"))
+        check_config(
+            "memory-safety-minimum", minimum_config, 0,
+            ok_assert=lambda stdout: assert_single_budget(
+                stdout, 256 * MIB, "memory_limit_mib"),
+            outputs=[budget_output],
+        )
+
+        both_config = write_config(
+            workspace, "memory-both",
+            single_toml(
+                budget_output,
+                "memory_limit_mib = 1024\nmemory_limit_fraction = 0.25\n"))
+        check_config(
+            "memory-both-fields", both_config, 2,
+            stderr_contains=["memory_limit_mib", "memory_limit_fraction",
+                             "choose one"],
+            outputs=[budget_output],
+        )
+
+        total_mib = total_memory_bytes() // MIB
+        invalid_memory = [
+            ("memory-zero-mib", "memory_limit_mib = 0\n",
+             ["safety minimum"]),
+            ("memory-below-minimum", "memory_limit_mib = 255\n",
+             ["safety minimum", "256"]),
+            ("memory-above-memtotal",
+             "memory_limit_mib = {}\n".format(total_mib + 1024),
+             ["exceeds MemTotal"]),
+            ("memory-fraction-zero", "memory_limit_fraction = 0.0\n",
+             ["greater than 0"]),
+            ("memory-fraction-negative", "memory_limit_fraction = -0.1\n",
+             ["greater than 0"]),
+            ("memory-fraction-above-one", "memory_limit_fraction = 1.01\n",
+             ["at most 1.0"]),
+            ("memory-fraction-nan", "memory_limit_fraction = nan\n",
+             ["greater than 0"]),
+            ("memory-mib-wrong-type", 'memory_limit_mib = "1024"\n',
+             ["invalid config file"]),
+        ]
+        for name, extra, needles in invalid_memory:
+            path = write_config(
+                workspace, name, single_toml(budget_output, extra))
+            check_config(
+                name, path, 2, stderr_contains=needles,
+                outputs=[budget_output],
+            )
+
+        override_zero = write_config(
+            workspace, "ring-budget-zero",
+            single_toml(
+                budget_output,
+                "memory_limit_mib = 1024\nring_budget_mib = 0\n"))
+        check_config(
+            "ring-budget-zero", override_zero, 2,
+            stderr_contains=["ring_budget_mib", "greater than zero"],
+            outputs=[budget_output],
+        )
+        override_over_memory = write_config(
+            workspace, "ring-budget-over-memory",
+            single_toml(
+                budget_output,
+                "memory_limit_mib = 1024\nring_budget_mib = 1025\n"))
+        check_config(
+            "ring-budget-over-memory", override_over_memory, 2,
+            stderr_contains=["ring_budget_mib", "exceeds the memory limit"],
+            outputs=[budget_output],
+        )
+        override_valid = write_config(
+            workspace, "ring-budget-valid",
+            single_toml(
+                budget_output,
+                "memory_limit_mib = 1024\nring_budget_mib = 128\n"))
+        check_config(
+            "ring-budget-valid-single", override_valid, 0,
+            ok_assert=lambda stdout: assert_single_budget(
+                stdout, 1024 * MIB, "memory_limit_mib"),
+            outputs=[budget_output],
+        )
+
+        # 4fb63c6: a single-port ring must also fit the same derived cap; it is
+        # rejected at configuration time instead of starting and immediately
+        # stopping. Accepted single-port rings report min(ring, cap).
+        single_ring_too_big = write_config(
+            workspace, "single-ring-too-big",
+            single_toml(
+                budget_output,
+                "memory_limit_mib = 256\nring_buffer = \"128MB\"\n"))
+        check_config(
+            "single-ring-over-derived-budget", single_ring_too_big, 2,
+            stderr_contains=["memory/engine-derived budget", "128.0 MiB",
+                             "64.0 MiB"],
+            outputs=[budget_output],
+        )
+        single_ring_override_too_small = write_config(
+            workspace, "single-ring-override-too-small",
+            single_toml(
+                budget_output,
+                "memory_limit_mib = 1024\nring_buffer = \"128MB\"\n"
+                "ring_budget_mib = 64\n"))
+        check_config(
+            "single-ring-override-too-small",
+            single_ring_override_too_small, 2,
+            stderr_contains=["memory/engine-derived budget", "128.0 MiB",
+                             "64.0 MiB"],
+            outputs=[budget_output],
+        )
+        single_ring_fits = write_config(
+            workspace, "single-ring-fits",
+            single_toml(
+                budget_output,
+                "memory_limit_mib = 512\nring_buffer = \"128MB\"\n"))
+        check_config(
+            "single-ring-fits-derived-budget", single_ring_fits, 0,
+            ok_assert=lambda stdout: assert_single_budget(
+                stdout, 512 * MIB, "memory_limit_mib"),
+            outputs=[budget_output],
+        )
+
+        # ---------------------------------------------------------------
+        # D-072: multi-port ring budget is derived from the resolved memory
+        # limit and the number of engine queues, then compared with the sum of
+        # the per-port rings. It is rejected, never silently truncated.
+        # ---------------------------------------------------------------
+        default_multi_outputs = [
+            os.path.join(workspace, "mem-default-multi-{}.pcapng".format(i))
+            for i in range(2)
+        ]
+        default_multi = write_config(
+            workspace, "memory-default-multi",
+            multi_toml(
+                [
+                    port("nosuch{}".format(i), output)
+                    for i, output in enumerate(default_multi_outputs)
+                ],
+                {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+            ),
+        )
+        check_config(
+            "multi-memory-default", default_multi, 0,
+            ok_assert=lambda stdout: assert_multi_ok(
+                stdout, 2, 2 * 64 * MIB,
+                expected_memory_limit_bytes=default_memory,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=2 * 64 * MIB),
+            outputs=default_multi_outputs,
+        )
+
+        mem_1024 = 1024 * MIB
+        no_engine_budget = expected_ring_budget_bytes(mem_1024, 0)
+        two_engine_budget = expected_ring_budget_bytes(mem_1024, 2)
+        three_engine_budget = expected_ring_budget_bytes(mem_1024, 3)
+        check(no_engine_budget == 448 * MIB,
+              "internal error: 1024 MiB without engines must yield 448 MiB")
+        check(two_engine_budget == 368 * MIB,
+              "internal error: 1024 MiB with two engines must yield 368 MiB")
+        check(three_engine_budget == 328 * MIB,
+              "internal error: 1024 MiB with three engines must yield 328 MiB")
+
+        def derived_ports(count, prefix):
+            outputs = [
+                os.path.join(workspace, "{}-{}.pcapng".format(prefix, index))
+                for index in range(count)
+            ]
+            ports = [
+                port("nosuch{}".format(index), output, ring="128MB")
+                for index, output in enumerate(outputs)
+            ]
+            return outputs, ports
+
+        # No engines: 3 x 128 MiB (384) fits the 448 MiB derived budget.
+        out_no_engine, ports_no_engine = derived_ports(3, "derived-no-engine")
+        config_no_engine = write_config(
+            workspace, "derived-no-engine",
+            multi_toml(ports_no_engine,
+                       dict(shared, memory_limit_mib=1024)),
+        )
+        check_config(
+            "derived-budget-no-engines", config_no_engine, 0,
+            ok_assert=lambda stdout: assert_multi_ok(
+                stdout, 3, 3 * 128 * MIB,
+                expected_memory_limit_bytes=mem_1024,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=3 * 128 * MIB),
+            outputs=out_no_engine,
+        )
+
+        veth_all = "\n[veth]\nfilter = \"all\"\n"
+
+        # Two default engines: the same 384 MiB no longer fits 368 MiB.
+        out_two_engine, ports_two_engine = derived_ports(3, "derived-two-engine")
+        config_two_engine = write_config(
+            workspace, "derived-two-engine",
+            multi_toml(ports_two_engine,
+                       dict(shared, memory_limit_mib=1024)) + veth_all,
+        )
+        check_config(
+            "derived-budget-two-engines-over", config_two_engine, 2,
+            stderr_contains=["aggregate ring buffer", "368.0 MiB",
+                             "memory/engine-derived"],
+            outputs=out_two_engine,
+        )
+
+        # A 2 x 128 MiB layout still fits the 368 MiB two-engine budget.
+        out_two_engine_ok, ports_two_engine_ok = derived_ports(
+            2, "derived-two-engine-ok")
+        config_two_engine_ok = write_config(
+            workspace, "derived-two-engine-ok",
+            multi_toml(ports_two_engine_ok,
+                       dict(shared, memory_limit_mib=1024)) + veth_all,
+        )
+        check_config(
+            "derived-budget-two-engines-ok", config_two_engine_ok, 0,
+            ok_assert=lambda stdout: assert_multi_ok(
+                stdout, 2, 2 * 128 * MIB,
+                expected_memory_limit_bytes=mem_1024,
+                expected_engine_count=2,
+                expected_ring_budget_bytes=2 * 128 * MIB),
+            outputs=out_two_engine_ok,
+        )
+
+        # Three explicit engines reserve another 80 MiB: 328 MiB.
+        out_three_engine, ports_three_engine = derived_ports(
+            3, "derived-three-engine")
+        three_engine_text = multi_toml(
+            ports_three_engine, dict(shared, memory_limit_mib=1024))
+        three_engine_text += veth_all
+        for index in range(3):
+            three_engine_text += (
+                "\n[[veth.engine]]\nname = \"engine-{}\"\niface = "
+                "\"nsmbit-engine-{}\"\n".format(index, index))
+        config_three_engine = write_config(
+            workspace, "derived-three-engine", three_engine_text)
+        check_config(
+            "derived-budget-three-engines-over", config_three_engine, 2,
+            stderr_contains=["aggregate ring buffer", "328.0 MiB",
+                             "memory/engine-derived"],
+            outputs=out_three_engine,
+        )
+
+        # ring_budget_mib overrides the formula but is still bounded by the
+        # memory limit. 3 x 64 MiB fits 192 MiB; 4 x 64 MiB does not.
+        override_outputs_ok = [
+            os.path.join(workspace, "override-ring-{}.pcapng".format(index))
+            for index in range(3)
+        ]
+        override_ok = write_config(
+            workspace, "ring-budget-override-ok",
+            multi_toml(
+                [
+                    port("nosuch{}".format(index), output)
+                    for index, output in enumerate(override_outputs_ok)
+                ],
+                dict(shared, memory_limit_mib=1024, ring_budget_mib=192),
+            ),
+        )
+        check_config(
+            "ring-budget-override-ok", override_ok, 0,
+            ok_assert=lambda stdout: assert_multi_ok(
+                stdout, 3, 3 * 64 * MIB,
+                expected_memory_limit_bytes=mem_1024,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=192 * MIB),
+            outputs=override_outputs_ok,
+        )
+
+        override_outputs_bad = [
+            os.path.join(workspace, "override-ring-bad-{}.pcapng".format(index))
+            for index in range(4)
+        ]
+        override_bad = write_config(
+            workspace, "ring-budget-override-bad",
+            multi_toml(
+                [
+                    port("nosuch{}".format(index), output)
+                    for index, output in enumerate(override_outputs_bad)
+                ],
+                dict(shared, memory_limit_mib=1024, ring_budget_mib=192),
+            ),
+        )
+        check_config(
+            "ring-budget-override-exceeded", override_bad, 2,
+            stderr_contains=["aggregate ring buffer", "192.0 MiB",
+                             "memory/engine-derived"],
+            outputs=override_outputs_bad,
+        )
+
+        # Without the override the same 4 x 64 MiB layout fits 448 MiB, which
+        # proves the override is what rejected it above.
+        no_override_outputs = [
+            os.path.join(workspace, "no-override-{}.pcapng".format(index))
+            for index in range(4)
+        ]
+        no_override = write_config(
+            workspace, "ring-budget-no-override",
+            multi_toml(
+                [
+                    port("nosuch{}".format(index), output)
+                    for index, output in enumerate(no_override_outputs)
+                ],
+                dict(shared, memory_limit_mib=1024),
+            ),
+        )
+        check_config(
+            "ring-budget-no-override", no_override, 0,
+            ok_assert=lambda stdout: assert_multi_ok(
+                stdout, 4, 4 * 64 * MIB,
+                expected_memory_limit_bytes=mem_1024,
+                expected_engine_count=0,
+                expected_ring_budget_bytes=4 * 64 * MIB),
+            outputs=no_override_outputs,
         )
 
         # ---------------------------------------------------------------

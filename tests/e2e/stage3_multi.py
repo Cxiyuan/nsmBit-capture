@@ -123,8 +123,24 @@ from xdp_e2e import (
 
 RING_64 = 64 * 1024 * 1024
 RING_128 = 128 * 1024 * 1024
+MIB = 1024 * 1024
 MULTI_RING_BUDGET = 192 * 1024 * 1024
 MEMORY_LIMIT_MIB = 512
+MULTI_MEMORY_LIMIT_BYTES = MEMORY_LIMIT_MIB * MIB
+# D-072 derived cap for the 512 MiB test limit with no engine queues:
+# (512 - 128) * 50% = 192 MiB. The reported budget is min(configured rings, cap).
+MULTI_RING_BUDGET_CAP_BYTES = (MULTI_MEMORY_LIMIT_BYTES - 128 * MIB) // 2
+MULTI_SHARED = {
+    "duration": 60,
+    "reserve_size": "0",
+    "stats_interval": 1,
+    "memory_limit_mib": MEMORY_LIMIT_MIB,
+}
+MULTI_SHARED_SUSTAINED = dict(MULTI_SHARED, duration=120)
+
+
+def reported_ring_budget(rings):
+    return min(sum(rings), MULTI_RING_BUDGET_CAP_BYTES)
 
 MARKER = b"P3M"
 UDP_PAYLOAD_LEN = 64
@@ -593,7 +609,10 @@ def assert_port_output(topology, output, stats_path, mode, count,
 
 
 def assert_aggregate(log, ports, started, failed, exit_code, ring_total,
-                     max_file_total=None):
+                     max_file_total=None,
+                     memory_limit_bytes=MULTI_MEMORY_LIMIT_BYTES,
+                     engine_count=0,
+                     ring_budget_bytes=None):
     aggregate = aggregate_from_log(log)
     check(aggregate is not None,
           "capture has no capture_aggregate line:\n{}".format(log))
@@ -612,6 +631,17 @@ def assert_aggregate(log, ports, started, failed, exit_code, ring_total,
     check(aggregate.get("ring_buffer_bytes_total") == str(ring_total),
           "aggregate ring total is {!r}, expected {}:\n{}".format(
               aggregate.get("ring_buffer_bytes_total"), ring_total, log))
+    check(aggregate.get("memory_limit_bytes") == str(memory_limit_bytes),
+          "aggregate memory_limit_bytes is {!r}, expected {}:\n{}".format(
+              aggregate.get("memory_limit_bytes"), memory_limit_bytes, log))
+    check(aggregate.get("engine_count") == str(engine_count),
+          "aggregate engine_count is {!r}, expected {}:\n{}".format(
+              aggregate.get("engine_count"), engine_count, log))
+    if ring_budget_bytes is None:
+        ring_budget_bytes = min(ring_total, MULTI_RING_BUDGET_CAP_BYTES)
+    check(aggregate.get("ring_budget_bytes") == str(ring_budget_bytes),
+          "aggregate ring_budget_bytes is {!r}, expected {}:\n{}".format(
+              aggregate.get("ring_budget_bytes"), ring_budget_bytes, log))
     if max_file_total is not None:
         check(aggregate.get("max_file_bytes_total") == str(max_file_total),
               "aggregate max_file total is {!r}, expected {}:\n{}".format(
@@ -711,6 +741,7 @@ def run_multi_case(context, tag, counts, rings, check_rss=True):
                 "duration": 60,
                 "reserve_size": "0",
                 "stats_interval": 1,
+                "memory_limit_mib": MEMORY_LIMIT_MIB,
             },
         )
         capture = base.CaptureProcess(
@@ -729,6 +760,23 @@ def run_multi_case(context, tag, counts, rings, check_rss=True):
                   "{} startup ring_buffer_bytes is {!r}, expected {}".format(
                       topology.host_if, fields.get("ring_buffer_bytes"),
                       rings[index]))
+            check(fields.get("memory_limit_bytes")
+                  == str(MULTI_MEMORY_LIMIT_BYTES),
+                  "{} startup memory_limit_bytes is {!r}, expected {}".format(
+                      topology.host_if, fields.get("memory_limit_bytes"),
+                      MULTI_MEMORY_LIMIT_BYTES))
+            check("memory_limit_mib"
+                  in fields.get("memory_limit_source", ""),
+                  "{} startup memory_limit_source is {!r}".format(
+                      topology.host_if, fields.get("memory_limit_source")))
+            check(fields.get("engine_count") == "0",
+                  "{} startup engine_count is {!r}, expected 0".format(
+                      topology.host_if, fields.get("engine_count")))
+            check(fields.get("ring_budget_bytes")
+                  == str(reported_ring_budget(rings)),
+                  "{} startup ring_budget_bytes is {!r}, expected {}".format(
+                      topology.host_if, fields.get("ring_budget_bytes"),
+                      reported_ring_budget(rings)))
             check(fields.get("snaplen") == "9000",
                   "{} startup snaplen is {!r}".format(
                       topology.host_if, fields.get("snaplen")))
@@ -842,7 +890,8 @@ def _missing_interface_case(context):
         ]
         config_path = write_multi_config(
             context, "failure-missing.toml", ports,
-            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1,
+             "memory_limit_mib": MEMORY_LIMIT_MIB},
         )
         capture = base.CaptureProcess(
             context, ["--config", config_path],
@@ -919,7 +968,8 @@ def _attach_conflict_case(context):
         ]
         config_path = write_multi_config(
             context, "failure-attach.toml", ports,
-            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1,
+             "memory_limit_mib": MEMORY_LIMIT_MIB},
         )
         capture = base.CaptureProcess(
             context, ["--config", config_path],
@@ -1018,7 +1068,8 @@ def _missing_output_directory_case(context):
         ]
         config_path = write_multi_config(
             context, "failure-dir.toml", ports,
-            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1,
+             "memory_limit_mib": MEMORY_LIMIT_MIB},
         )
         capture = base.CaptureProcess(
             context, ["--config", config_path],
@@ -1127,7 +1178,8 @@ def _write_failure_isolation_case(context):
         ]
         config_path = write_multi_config(
             context, "failure-write.toml", ports,
-            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1,
+             "memory_limit_mib": MEMORY_LIMIT_MIB},
         )
         capture = base.CaptureProcess(
             context, ["--config", config_path],
@@ -1333,7 +1385,8 @@ def _pcapng_write_isolation_case(context):
         ]
         config_path = write_multi_config(
             context, "failure-pcapng.toml", ports,
-            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1,
+             "memory_limit_mib": MEMORY_LIMIT_MIB},
         )
         env = os.environ.copy()
         env["LD_PRELOAD"] = context.pcapng_enospc
@@ -1730,7 +1783,8 @@ def run_sustained_rss_case(context, tag, rings):
 
         config_path = write_multi_config(
             context, "rss-sustained-{}.toml".format(tag), ports,
-            {"duration": 120, "reserve_size": "0", "stats_interval": 1},
+            {"duration": 120, "reserve_size": "0", "stats_interval": 1,
+             "memory_limit_mib": MEMORY_LIMIT_MIB},
         )
         capture = base.CaptureProcess(
             context, ["--config", config_path],
@@ -1749,6 +1803,21 @@ def run_sustained_rss_case(context, tag, rings):
                   "{}".format(
                       topology.host_if, fields.get("ring_buffer_bytes"),
                       rings[index]))
+            check(fields.get("memory_limit_bytes")
+                  == str(MULTI_MEMORY_LIMIT_BYTES),
+                  "{} sustained memory_limit_bytes is {!r}, expected "
+                  "{}".format(
+                      topology.host_if, fields.get("memory_limit_bytes"),
+                      MULTI_MEMORY_LIMIT_BYTES))
+            check(fields.get("engine_count") == "0",
+                  "{} sustained engine_count is {!r}, expected 0".format(
+                      topology.host_if, fields.get("engine_count")))
+            check(fields.get("ring_budget_bytes")
+                  == str(reported_ring_budget(rings)),
+                  "{} sustained ring_budget_bytes is {!r}, expected "
+                  "{}".format(
+                      topology.host_if, fields.get("ring_budget_bytes"),
+                      reported_ring_budget(rings)))
             modes[topology.host_if] = fields.get("mode")
 
         baseline = stage1.process_rss_mib(capture.pid)
@@ -1907,7 +1976,8 @@ def _start_limited_case(context, tag, env, ifaces_count=2):
             ports.append(base_port(topology, output, stats_path))
         config_path = write_multi_config(
             context, "{}.toml".format(tag), ports,
-            {"duration": 60, "reserve_size": "0", "stats_interval": 1},
+            {"duration": 60, "reserve_size": "0", "stats_interval": 1,
+             "memory_limit_mib": MEMORY_LIMIT_MIB},
         )
         capture = base.CaptureProcess(
             context, ["--config", config_path],
@@ -1986,8 +2056,15 @@ def scenario_rss_aggregate(context):
           "rss-aggregate exited {}, expected 5:\n{}".format(code, log))
     check("resident memory" in log,
           "rss-aggregate did not report resident memory:\n{}".format(log))
-    check("512" in log and "hard limit" in log,
-          "rss-aggregate did not name the 512 MiB hard limit:\n{}".format(log))
+    check("configured hard limit" in log,
+          "rss-aggregate did not name the configured hard limit:\n{}".format(
+              log))
+    check("512.0 MiB" in log,
+          "rss-aggregate did not report the 512 MiB configured limit:\n{}".format(
+              log))
+    check("resource_limit" in log,
+          "rss-aggregate did not name the resource_limit outcome:\n{}".format(
+              log))
     reasons = []
     for meta in result["metas"]:
         reason = meta.get("exit_reason")
