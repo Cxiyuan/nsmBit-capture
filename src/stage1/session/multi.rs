@@ -75,16 +75,22 @@ pub(super) fn run(
     let mut planned = plan(args, explicit, file, objects)?;
     let engine_count = veth_plan.map_or(0, |plan| plan.engines.len());
     let memory_limit_bytes = planned[0].config.memory_limit_bytes;
-    let ring_budget_bytes = limits::ring_budget_cap(
+    let ring_budget_cap = limits::ring_budget_cap(
         memory_limit_bytes,
         engine_count,
         planned[0].config.ring_budget_override,
     );
     for port in &mut planned {
         port.config.engine_count = engine_count;
+    }
+    let ring_total = validate_ports(&planned, ring_budget_cap)?;
+    // D-072: the reported ring budget is the smaller of the configured rings
+    // and the memory/engine-derived cap. Over-budget layouts are rejected
+    // above, never truncated.
+    let ring_budget_bytes = ring_total.min(ring_budget_cap);
+    for port in &mut planned {
         port.config.ring_budget_bytes = ring_budget_bytes;
     }
-    let ring_total = validate_ports(&planned, ring_budget_bytes)?;
     let max_snaplen = planned
         .iter()
         .map(|port| port.config.snaplen)

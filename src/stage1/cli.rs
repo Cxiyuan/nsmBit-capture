@@ -109,9 +109,10 @@ MEMORY BUDGET
   default fraction 0.25 of MemTotal). The resolved limit must be at least
   256 MiB and not above MemTotal. RSS above the limit stops safely with exit 5
   and `resource_limit`, after finalising pcapng/meta/stats.
-  Multi-port ring budget = (memory_limit - 128 MiB fixed overhead -
-  engines x 80 MiB) x 50%, compared with the sum of the per-port rings;
-  `ring_budget_mib` is an optional aggregate override within the memory limit.
+  Multi-port ring budget = min(sum of per-port rings, (memory_limit - 128 MiB
+  fixed overhead - engines x 80 MiB) x 50%); a layout whose ring sum exceeds
+  the derived cap is rejected. `ring_budget_mib` is an optional cap override
+  within the memory limit.
   Per-port ring buffer is 64 MiB default / 128 MiB maximum.
   Startup and --check-config print memory_limit_bytes, engine_count,
   ring_budget_bytes and ring_buffer_bytes.

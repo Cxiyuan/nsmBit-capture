@@ -10,7 +10,8 @@
 //! * ring buffer default 64 MiB, hard maximum 128 MiB;
 //! * multi-port aggregate ring budget derived from the memory limit and the
 //!   number of engine queues (fixed overhead 128 MiB, 80 MiB per engine, 50%
-//!   of the remaining budget), optionally overridden by `ring_budget_mib`;
+//!   of the remaining budget), optionally capped by `ring_budget_mib`; the
+//!   reported budget is the smaller of that cap and the configured rings;
 //! * capture duration default/hard maximum 1 hour;
 //! * single pcapng file default 10 GiB;
 //! * at least 20 GiB or 10% of the filesystem (whichever is larger) must stay

@@ -268,6 +268,20 @@ impl Effective {
             }
         };
 
+        let engine_count = veth.as_ref().map_or(0, |plan| plan.engines.len());
+        let ring_budget_cap =
+            limits::ring_budget_cap(memory_limit.bytes, engine_count, ring_budget_override);
+        let ring_bytes = u64::from(ring_buffer);
+        if ring_bytes > ring_budget_cap {
+            return Err(usage(format!(
+                "the ring buffer {} exceeds the memory/engine-derived budget {}; lower \
+                 `ring_buffer`, raise `memory_limit_mib`/`memory_limit_fraction`, or set a \
+                 higher `ring_budget_mib` within the memory limit",
+                limits::format_bytes(ring_bytes),
+                limits::format_bytes(ring_budget_cap)
+            )));
+        }
+
         Ok(Self {
             iface: iface.clone(),
             output: output.clone(),

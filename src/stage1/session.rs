@@ -212,9 +212,22 @@ fn run_inner(
     let mut config = build_config(&args, explicit, file.as_ref())?;
     let engine_count = veth_plan.as_ref().map_or(0, |plan| plan.engines.len());
     config.engine_count = engine_count;
-    // A single-port session has one ring; the aggregate multi-port budget is
-    // enforced in `session::multi`. Report the actual ring as its budget.
-    config.ring_budget_bytes = u64::from(config.ring_buffer_bytes);
+    let ring_budget_cap = limits::ring_budget_cap(
+        config.memory_limit_bytes,
+        engine_count,
+        config.ring_budget_override,
+    );
+    let ring_bytes = u64::from(config.ring_buffer_bytes);
+    if ring_bytes > ring_budget_cap {
+        return Err(usage(format!(
+            "the ring buffer {} exceeds the memory/engine-derived budget {}; lower \
+             `ring_buffer`, raise `memory_limit_mib`/`memory_limit_fraction`, or set a higher \
+             `ring_budget_mib` within the memory limit",
+            limits::format_bytes(ring_bytes),
+            limits::format_bytes(ring_budget_cap)
+        )));
+    }
+    config.ring_budget_bytes = ring_bytes.min(ring_budget_cap);
 
     // `--check-config` validates the effective configuration (file + command
     // line) without privileges, an interface lookup or XDP attach, and without
