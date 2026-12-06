@@ -704,9 +704,7 @@ impl Daemon {
         let session = self.lock_state().session.clone();
         let duration_completed = !requested
             && status.success()
-            && session
-                .as_ref()
-                .is_some_and(session_completed_by_duration);
+            && session.as_ref().is_some_and(session_completed_by_duration);
         let normal_exit = (requested && status.success()) || duration_completed;
 
         let mut state = self.lock_state();
