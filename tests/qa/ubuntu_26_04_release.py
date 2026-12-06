@@ -43,6 +43,7 @@ import traceback
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
 E2E_DIR = os.path.normpath(os.path.join(HERE, "..", "e2e"))
 sys.path.insert(0, E2E_DIR)
 

@@ -37,6 +37,33 @@ jobs:
     runs-on: [self-hosted, linux, x64, ubuntu-26.04]
     timeout-minutes: 120
     steps:
+      - name: Clean stale self-hosted workspace
+        run: |
+          set -euo pipefail
+          if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+            if [ "$(id -u)" -eq 0 ]; then
+              PYTHON=(python3)
+            else
+              PYTHON=(sudo -n python3)
+            fi
+            "${PYTHON[@]}" - "$GITHUB_WORKSPACE" <<'PY'
+          import os
+          import shutil
+          import sys
+
+          workspace = sys.argv[1]
+          for name in os.listdir(workspace):
+              path = os.path.join(workspace, name)
+              if os.path.islink(path) or os.path.isfile(path):
+                  os.unlink(path)
+              else:
+                  shutil.rmtree(path)
+          PY
+            if [ "$(id -u)" -ne 0 ]; then
+              sudo -n chown "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+            fi
+          fi
+
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
