@@ -1,0 +1,233 @@
+name: QA
+
+on:
+  pull_request:
+    branches-ignore:
+      - engine-zeek
+      - engine-suricata
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  qa-config-boundaries:
+    name: qa-config-boundaries (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Empty/oversized configurations, invalid filters/CIDR/ports/negation,
+      # colliding paths, range boundaries and the 2 MiB HTTP body limit. Every
+      # rejection must leave the file byte-identical and the daemon idle; the
+      # legal large document must be accepted verbatim. No root is needed, so
+      # this job also proves the API works for the unprivileged owner.
+      - name: Run configuration boundary checks
+        run: |
+          set -o pipefail
+          umask 077
+          python3 tests/e2e/qa_cloud.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario config-boundaries \
+            --os-label "ubuntu-24.04-qaconfig" 2>&1 | tee qa-config-boundaries.log
+
+      - name: Upload configuration evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: qa-config-boundaries
+          artifacts-dir: artifacts
+          log-file: qa-config-boundaries.log
+          artifact-path: |
+            artifacts/
+            qa-config-boundaries.log
+
+  qa-api-concurrency:
+    name: qa-api-concurrency (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Concurrent status/version/config reads, reloads, PUTs, simultaneous
+      # starts and mixed valid/invalid PUTs against a live veth capture. Exactly
+      # one start may win; the surviving configuration must be one complete
+      # document; no request may produce a 5xx or disturb the session.
+      - name: Run API concurrency checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/qa_cloud.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario api-concurrency \
+            --os-label "ubuntu-24.04-qaconcurrency" 2>&1 | tee qa-api-concurrency.log
+
+      - name: Upload concurrency evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: qa-api-concurrency
+          artifacts-dir: artifacts
+          log-file: qa-api-concurrency.log
+          artifact-path: |
+            artifacts/
+            qa-api-concurrency.log
+
+  qa-resource-leaks:
+    name: qa-resource-leaks (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Eight start/stop sessions with live traffic: worker fds, threads and
+      # RSS must stay flat and under the 512 MiB hard limit, stopped workers
+      # must not linger, and the daemon's fd count must not grow per session.
+      - name: Run resource leak checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/qa_cloud.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario resource-leaks \
+            --os-label "ubuntu-24.04-qaResource" 2>&1 | tee qa-resource-leaks.log
+
+      - name: Upload resource evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: qa-resource-leaks
+          artifacts-dir: artifacts
+          log-file: qa-resource-leaks.log
+          artifact-path: |
+            artifacts/
+            qa-resource-leaks.log
+
+  qa-error-paths:
+    name: qa-error-paths (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Missing interface/output directory, a real XDP attach conflict between
+      # two supervisors, worker SIGKILL with no automatic restart plus explicit
+      # recovery, and malformed/oversized HTTP requests that must return a JSON
+      # 400 without taking the daemon down.
+      - name: Run error-path checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/qa_cloud.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario error-paths \
+            --os-label "ubuntu-24.04-qaErrors" 2>&1 | tee qa-error-paths.log
+
+      - name: Upload error-path evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: qa-error-paths
+          artifacts-dir: artifacts
+          log-file: qa-error-paths.log
+          artifact-path: |
+            artifacts/
+            qa-error-paths.log
+
+  qa-multiport-limits:
+    name: qa-multiport-limits (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        uses: ./.github/actions/setup-probe-env
+
+      - name: Build nsm-cap and nsm-capd
+        run: cargo build --locked --bin nsm-cap --bin nsm-capd
+
+      # Three 64 MiB ports with independent pcapng/meta/stats and per-port
+      # traffic under the RSS limit; then 4 x 64 MiB, 2 x 128 MiB, 3 x 128 MiB,
+      # duplicate interfaces/outputs/stats and ambiguous top-level keys must all
+      # be a concrete 400 before a worker exists.
+      - name: Run multi-port limit checks
+        run: |
+          set -o pipefail
+          umask 077
+          sudo --preserve-env=PATH python3 tests/e2e/qa_cloud.py \
+            --nsm-capd "$PWD/target/debug/nsm-capd" \
+            --nsm-cap "$PWD/target/debug/nsm-cap" \
+            --artifacts "$PWD/artifacts" \
+            --scenario multiport-limits \
+            --os-label "ubuntu-24.04-qaMultiPort" 2>&1 | tee qa-multiport-limits.log
+
+      - name: Upload multi-port evidence
+        if: always()
+        uses: ./.github/actions/upload-e2e-artifacts
+        with:
+          name: qa-multiport-limits
+          artifacts-dir: artifacts
+          log-file: qa-multiport-limits.log
+          artifact-path: |
+            artifacts/
+            qa-multiport-limits.log
