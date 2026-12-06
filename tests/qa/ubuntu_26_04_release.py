@@ -415,6 +415,27 @@ def check_installed_files(artifacts):
         os.path.isdir("/etc/nsm-cap"),
         "installed package did not create /etc/nsm-cap",
     )
+    license_dir = "/usr/share/doc/nsm-cap/LICENSES"
+    license_names = (
+        "Apache-2.0.txt",
+        "BSD-2-Clause.txt",
+        "LGPL-2.1-only.txt",
+        "MIT.txt",
+    )
+    if os.path.isdir(license_dir):
+        for name in license_names:
+            path = os.path.join(license_dir, name)
+            check(
+                os.path.isfile(path),
+                "third-party license file is missing: {}".format(path),
+            )
+            assert_mode(path, 0o644, "third-party license")
+            check(os.path.getsize(path) > 0, "third-party license is empty: {}".format(path))
+        entries = sorted(os.listdir(license_dir))
+        check(
+            entries == sorted(license_names),
+            "LICENSES contains unexpected entries: {!r}".format(entries),
+        )
     for path in (
         "/lib/systemd/system/nsm-cap.service",
         "/usr/lib/systemd/system/nsm-cap.service",

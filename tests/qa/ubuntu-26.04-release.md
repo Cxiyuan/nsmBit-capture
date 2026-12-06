@@ -5,7 +5,7 @@
 | 文档版本 | v0.1（2026-12-06） |
 | 状态 | **未执行（缺 runner）**：`ubuntu-26.04` self-hosted runner 尚未提供；workflow 只提交，未触发。本文件定义命令、预期与判定，不代表任何用例已通过 |
 | 所有者 | tester |
-| 关联 | PR #38（`feat/FP-REL.1-deb-packaging`，head `f7d2c43`）；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
+| 关联 | PR #38（`feat/FP-REL.1-deb-packaging`；打包基线 `f7d2c43`，后续 license clarity 提交增加 `LICENSES/`）；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
 | 工作流 | `.github/workflows/release.yml`，名称 `Release validation (Ubuntu 26.04)` |
 | 运行环境 | `runs-on: [self-hosted, linux, x64, ubuntu-26.04]`；Ubuntu 26.04 amd64；Linux >= 5.18；root/sudo；veth/netns/XDP |
 | 触发 | **仅 `workflow_dispatch`**；不使用 `pull_request`；不使用 secrets；不对 fork PR 开放 |
@@ -114,7 +114,7 @@ dpkg-deb -f nsm-cap_1.0.0_amd64.deb Depends
 
 - `Package=nsm-cap`、`Version=1.0.0`、`Architecture=amd64`。
 - `Depends` 含 `libc6`；默认 feature 不应出现 `libelf`/`zlib`/`libclang`。
-- 文件清单必须精确等于：
+- 核心文件清单必须精确等于：
   ```text
   /usr/bin/nsm-cap
   /usr/bin/nsm-capd
@@ -128,7 +128,10 @@ dpkg-deb -f nsm-cap_1.0.0_amd64.deb Depends
   /usr/share/doc/nsm-cap/copyright
   /usr/share/doc/nsm-cap/changelog.gz
   ```
-- 不包含 `preinst/postinst/prerm/postrm`；不安装 systemd unit/init 脚本；不自动启动服务。
+- `/usr/share/doc/nsm-cap/LICENSES/` 可选；如果存在，只允许且必须包含
+  `Apache-2.0.txt`、`BSD-2-Clause.txt`、`LGPL-2.1-only.txt`、`MIT.txt` 四个文件，
+  且非空、0644。不存在时不判失败（T-REL-1 只要求 README/USAGE/LICENSE/NOTICE/变更说明）。
+- 不允许出现其他未声明的文件；不允许 `preinst/postinst/prerm/postrm`；不安装 systemd unit/init 脚本；不自动启动服务。
 - `nsmbit` 是 `nsm-cap` 的兼容别名/包装；`nsmbit-probe` 保留原 stage-0 探针（D-066 选择 A），不改成 `nsm-cap`。
 
 ### 3.5 安装、版本与文件
@@ -230,7 +233,7 @@ sudo dpkg --purge nsm-cap
 | 26.04-REL-01 | 预检 OS/内核/权限/工具 | `ID=ubuntu`、`VERSION_ID=26.04`、kernel >=5.18、root/sudo、工具齐全 | workflow 日志 |
 | 26.04-REL-02 | 26.04 源码树构建 deb | `dpkg-checkbuilddeps` + `dpkg-buildpackage` 退出 0，产物 `nsm-cap_1.0.0_amd64.deb` | `dpkg-checkbuilddeps.log`、`dpkg-buildpackage.log` |
 | 26.04-REL-03 | deb 元数据/依赖 | Package/Version/Architecture 精确；Depends 含 libc6，不含 libelf/zlib/libclang | `dpkg-deb-info.txt` |
-| 26.04-REL-04 | deb 内容/无服务脚本 | 文件清单精确匹配；无 preinst/postinst/prerm/postrm/systemd | `dpkg-deb-contents.txt` |
+| 26.04-REL-04 | deb 内容/无服务脚本 | 核心文件清单精确匹配；`LICENSES/` 只允许四个已知第三方全文；无 preinst/postinst/prerm/postrm/systemd | `dpkg-deb-contents.txt` |
 | 26.04-REL-05 | 安装/版本 | `dpkg -i` 0；状态 `install ok installed 1.0.0` | `dpkg-install.log`、`versions.txt` |
 | 26.04-REL-06 | 四个二进制/别名 | `nsm-cap`/`nsm-capd`/`nsmbit`/`nsmbit-probe` 的 `--version` 显示名和版本正确 | `versions.log` |
 | 26.04-REL-07 | 文件权限/无 setuid | 二进制 0755、文档 0644、无 setuid、无 service | 脚本日志 |

@@ -167,9 +167,12 @@ jobs:
             esac
           done
 
-          expected="$RUNNER_TEMP/expected-contents.txt"
-          actual="$RUNNER_TEMP/actual-contents.txt"
-          cat > "$expected" <<'EOF'
+          expected_core="$RUNNER_TEMP/expected-core-contents.txt"
+          expected_licenses="$RUNNER_TEMP/expected-license-contents.txt"
+          actual_all="$RUNNER_TEMP/actual-contents.txt"
+          actual_core="$RUNNER_TEMP/actual-core-contents.txt"
+          actual_licenses="$RUNNER_TEMP/actual-license-contents.txt"
+          cat > "$expected_core" <<'EOF'
           ./etc/nsm-cap/nsm-cap.toml.example
           ./usr/bin/nsm-cap
           ./usr/bin/nsm-capd
@@ -182,9 +185,21 @@ jobs:
           ./usr/share/doc/nsm-cap/changelog.gz
           ./usr/share/doc/nsm-cap/copyright
           EOF
-          dpkg-deb --fsys-tarfile "$deb" | tar -tf - | grep -v '/$' | LC_ALL=C sort > "$actual"
-          LC_ALL=C sort -o "$expected" "$expected"
-          diff -u "$expected" "$actual"
+          dpkg-deb --fsys-tarfile "$deb" | tar -tf - | grep -v '/$' | LC_ALL=C sort > "$actual_all"
+          awk 'index($0, "./usr/share/doc/nsm-cap/LICENSES/") == 1' "$actual_all" > "$actual_licenses"
+          awk 'index($0, "./usr/share/doc/nsm-cap/LICENSES/") != 1' "$actual_all" > "$actual_core"
+          LC_ALL=C sort -o "$expected_core" "$expected_core"
+          diff -u "$expected_core" "$actual_core"
+          if [ -s "$actual_licenses" ]; then
+            cat > "$expected_licenses" <<'EOF'
+          ./usr/share/doc/nsm-cap/LICENSES/Apache-2.0.txt
+          ./usr/share/doc/nsm-cap/LICENSES/BSD-2-Clause.txt
+          ./usr/share/doc/nsm-cap/LICENSES/LGPL-2.1-only.txt
+          ./usr/share/doc/nsm-cap/LICENSES/MIT.txt
+          EOF
+            LC_ALL=C sort -o "$expected_licenses" "$expected_licenses"
+            diff -u "$expected_licenses" "$actual_licenses"
+          fi
 
           control_tar="$RUNNER_TEMP/nsm-cap-control.tar"
           dpkg-deb --ctrl-tarfile "$deb" > "$control_tar"
