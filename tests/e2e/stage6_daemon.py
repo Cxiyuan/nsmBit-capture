@@ -205,6 +205,9 @@ def base_config(
     stats_interval=1,
     max_file_size="10GB",
     reserve_size="0",
+    memory_limit_mib=None,
+    memory_limit_fraction=None,
+    ring_budget_mib=None,
 ):
     lines = [
         "iface = {}".format(toml_value(iface)),
@@ -216,6 +219,13 @@ def base_config(
         'ring_buffer = "64MB"',
         "stats_interval = {}".format(stats_interval),
     ]
+    if memory_limit_mib is not None:
+        lines.append("memory_limit_mib = {}".format(memory_limit_mib))
+    if memory_limit_fraction is not None:
+        lines.append("memory_limit_fraction = {}".format(
+            memory_limit_fraction))
+    if ring_budget_mib is not None:
+        lines.append("ring_budget_mib = {}".format(ring_budget_mib))
     if filter_expression is not None:
         lines.append("filter = {}".format(toml_value(filter_expression)))
     if stats_path is not None:
@@ -307,12 +317,16 @@ def veth_config(
     return "\n".join(lines) + "\n"
 
 
-def multiport_config(ports, *, ring_buffer=None):
+def multiport_config(ports, *, ring_buffer=None, memory_limit_mib=None,
+                     memory_limit_fraction=None, ring_budget_mib=None,
+                     veth_all=False):
     """Multi-port TOML for `[[capture]]`.
 
     Each `ports` entry is a dict with `iface`, `output` and optional `filter`,
     `stats`, `stats_path`, `ring_buffer`. Shared settings stay at the top
-    level, exactly as the product documents them.
+    level, exactly as the product documents them. D-072 memory fields are
+    emitted when supplied; `veth_all` adds a `[veth] filter = "all"` table so
+    the default two engine queues count towards the ring budget.
     """
     lines = [
         "duration = 3600",
@@ -322,6 +336,13 @@ def multiport_config(ports, *, ring_buffer=None):
     ]
     if ring_buffer is not None:
         lines.append("ring_buffer = {}".format(toml_value(ring_buffer)))
+    if memory_limit_mib is not None:
+        lines.append("memory_limit_mib = {}".format(memory_limit_mib))
+    if memory_limit_fraction is not None:
+        lines.append("memory_limit_fraction = {}".format(
+            memory_limit_fraction))
+    if ring_budget_mib is not None:
+        lines.append("ring_budget_mib = {}".format(ring_budget_mib))
     for port in ports:
         lines.extend(
             [
@@ -339,6 +360,8 @@ def multiport_config(ports, *, ring_buffer=None):
             lines.append("stats_path = {}".format(toml_value(port["stats_path"])))
         if port.get("ring_buffer") is not None:
             lines.append("ring_buffer = {}".format(toml_value(port["ring_buffer"])))
+    if veth_all:
+        lines.extend(["", "[veth]", 'filter = "all"'])
     return "\n".join(lines) + "\n"
 
 
@@ -2731,7 +2754,8 @@ def scenario_multiport(context):
                 "filter": "port=42000",
                 "stats": True,
             },
-        ]
+        ],
+        memory_limit_mib=512,
     )
     write_private_text(config, valid_text)
     daemon = Daemon(context, "multiport", config)
@@ -2886,8 +2910,74 @@ def scenario_multiport(context):
                         {"iface": second.host_if, "output": output1},
                     ],
                     ring_buffer="128MB",
+                    memory_limit_mib=512,
                 ),
-                ("aggregate ring buffer", "192"),
+                ("aggregate ring buffer", "192", "memory/engine-derived"),
+            ),
+            (
+                "memory both fields",
+                multiport_config(
+                    [
+                        {"iface": first.host_if, "output": output0},
+                        {"iface": second.host_if, "output": output1},
+                    ],
+                    memory_limit_mib=512,
+                    memory_limit_fraction=0.25,
+                ),
+                ("memory_limit_mib", "memory_limit_fraction", "choose one"),
+            ),
+            (
+                "memory below the safety minimum",
+                multiport_config(
+                    [
+                        {"iface": first.host_if, "output": output0},
+                        {"iface": second.host_if, "output": output1},
+                    ],
+                    memory_limit_mib=255,
+                ),
+                ("safety minimum", "256"),
+            ),
+            (
+                "ring budget override zero",
+                multiport_config(
+                    [
+                        {"iface": first.host_if, "output": output0},
+                        {"iface": second.host_if, "output": output1},
+                    ],
+                    memory_limit_mib=512,
+                    ring_budget_mib=0,
+                ),
+                ("ring_budget_mib", "greater than zero"),
+            ),
+            (
+                "ring budget override above memory",
+                multiport_config(
+                    [
+                        {"iface": first.host_if, "output": output0},
+                        {"iface": second.host_if, "output": output1},
+                    ],
+                    memory_limit_mib=512,
+                    ring_budget_mib=513,
+                ),
+                ("ring_budget_mib", "exceeds the memory limit"),
+            ),
+            (
+                "engine-derived ring budget",
+                multiport_config(
+                    [
+                        {"iface": "lo",
+                         "output": context.scratch_path("mp-eng-a.pcapng")},
+                        {"iface": "eth0",
+                         "output": context.scratch_path("mp-eng-b.pcapng")},
+                        {"iface": "eth1",
+                         "output": context.scratch_path("mp-eng-c.pcapng")},
+                    ],
+                    ring_buffer="128MB",
+                    memory_limit_mib=1024,
+                    veth_all=True,
+                ),
+                ("aggregate ring buffer", "368.0 MiB",
+                 "memory/engine-derived"),
             ),
         ]
         for label, bad_text, fragments in invalid_cases:

@@ -338,9 +338,58 @@ def scenario_config_boundaries(context):
                     {"iface": "eth0", "output": context.scratch_path("qa-ring-b.pcapng")},
                 ],
                 ring_buffer="128MB",
+                memory_limit_mib=MEMORY_LIMIT_MIB,
             ),
-            ("aggregate ring buffer", "192"),
+            ("aggregate ring buffer", "192", "memory/engine-derived"),
         )
+
+        # D-072 memory budget validation through the same PUT endpoint.
+        for label, overrides, fragments in [
+            (
+                "memory-both-fields",
+                {"memory_limit_mib": MEMORY_LIMIT_MIB,
+                 "memory_limit_fraction": 0.25},
+                ("memory_limit_mib", "memory_limit_fraction", "choose one"),
+            ),
+            (
+                "memory-zero-mib",
+                {"memory_limit_mib": 0},
+                ("safety minimum",),
+            ),
+            (
+                "memory-below-minimum",
+                {"memory_limit_mib": 255},
+                ("safety minimum", "256"),
+            ),
+            (
+                "memory-fraction-zero",
+                {"memory_limit_fraction": 0.0},
+                ("greater than 0",),
+            ),
+            (
+                "memory-fraction-above-one",
+                {"memory_limit_fraction": 1.01},
+                ("at most 1.0",),
+            ),
+            (
+                "ring-budget-zero",
+                {"memory_limit_mib": MEMORY_LIMIT_MIB,
+                 "ring_budget_mib": 0},
+                ("ring_budget_mib", "greater than zero"),
+            ),
+            (
+                "ring-budget-over-memory",
+                {"memory_limit_mib": MEMORY_LIMIT_MIB,
+                 "ring_budget_mib": MEMORY_LIMIT_MIB + 1},
+                ("ring_budget_mib", "exceeds the memory limit"),
+            ),
+        ]:
+            reject(
+                label,
+                config_text("lo", output,
+                            stats_disabled=True, **overrides),
+                fragments,
+            )
 
         # Contradictory artifacts.
         reject(
@@ -1292,7 +1341,8 @@ def scenario_multiport_limits(context):
         [
             {"iface": topology.host_if, "output": output, "filter": "port={}".format(port), "stats": True}
             for topology, output, port in zip((first, second, third), outputs, filters)
-        ]
+        ],
+        memory_limit_mib=MEMORY_LIMIT_MIB,
     )
     write_private_text(config, valid_text)
     daemon = Daemon(context, "qa-multiport", config)
@@ -1358,18 +1408,53 @@ def scenario_multiport_limits(context):
         invalid_cases = [
             (
                 "four-times-64",
-                multiport_config(dummy_ports),
-                ("aggregate ring buffer", "192"),
+                multiport_config(dummy_ports, memory_limit_mib=MEMORY_LIMIT_MIB),
+                ("aggregate ring buffer", "192", "memory/engine-derived"),
             ),
             (
                 "two-times-128",
-                multiport_config(dummy_ports[:2], ring_buffer="128MB"),
-                ("aggregate ring buffer", "192"),
+                multiport_config(dummy_ports[:2], ring_buffer="128MB",
+                                 memory_limit_mib=MEMORY_LIMIT_MIB),
+                ("aggregate ring buffer", "192", "memory/engine-derived"),
             ),
             (
                 "three-times-128",
-                multiport_config(dummy_ports[:3], ring_buffer="128MB"),
-                ("aggregate ring buffer", "192"),
+                multiport_config(dummy_ports[:3], ring_buffer="128MB",
+                                 memory_limit_mib=MEMORY_LIMIT_MIB),
+                ("aggregate ring buffer", "192", "memory/engine-derived"),
+            ),
+            (
+                "memory-both-fields",
+                multiport_config(dummy_ports[:2],
+                                 memory_limit_mib=MEMORY_LIMIT_MIB,
+                                 memory_limit_fraction=0.25),
+                ("memory_limit_mib", "memory_limit_fraction", "choose one"),
+            ),
+            (
+                "memory-below-minimum",
+                multiport_config(dummy_ports[:2], memory_limit_mib=255),
+                ("safety minimum", "256"),
+            ),
+            (
+                "ring-budget-override-zero",
+                multiport_config(dummy_ports[:2],
+                                 memory_limit_mib=MEMORY_LIMIT_MIB,
+                                 ring_budget_mib=0),
+                ("ring_budget_mib", "greater than zero"),
+            ),
+            (
+                "ring-budget-override-over-memory",
+                multiport_config(dummy_ports[:2],
+                                 memory_limit_mib=MEMORY_LIMIT_MIB,
+                                 ring_budget_mib=MEMORY_LIMIT_MIB + 1),
+                ("ring_budget_mib", "exceeds the memory limit"),
+            ),
+            (
+                "engine-derived-ring-budget",
+                multiport_config(dummy_ports[:3], ring_buffer="128MB",
+                                 memory_limit_mib=1024, veth_all=True),
+                ("aggregate ring buffer", "368.0 mib",
+                 "memory/engine-derived"),
             ),
             (
                 "duplicate-iface",

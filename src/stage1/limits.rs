@@ -4,8 +4,14 @@
 //! the web frontend, so it must never consume unbounded CPU, memory or disk.
 //! This module owns the numeric budgets from `02-功能规划.md` section 5:
 //!
-//! * memory hard limit 512 MiB (resident set is checked periodically);
+//! * memory limit configurable (default 25% of MemTotal), with an RSS safety
+//!   stop; [`MEMORY_LIMIT_BYTES`] is retained as the legacy stage-1 512 MiB
+//!   constant for compatibility/tests, not as the runtime default;
 //! * ring buffer default 64 MiB, hard maximum 128 MiB;
+//! * multi-port aggregate ring budget derived from the memory limit and the
+//!   number of engine queues (fixed overhead 128 MiB, 80 MiB per engine, 50%
+//!   of the remaining budget), optionally capped by `ring_budget_mib`; the
+//!   reported budget is the smaller of that cap and the configured rings;
 //! * capture duration default/hard maximum 1 hour;
 //! * single pcapng file default 10 GiB;
 //! * at least 20 GiB or 10% of the filesystem (whichever is larger) must stay
@@ -19,23 +25,172 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::error::{internal, io as io_error, ProbeError};
+use crate::error::{internal, io as io_error, usage, ProbeError};
 
+/// Legacy stage-1 hard limit. Retained for compatibility and the existing
+/// stage-1 contract check; the runtime limit comes from
+/// [`resolve_memory_limit`].
 pub const MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Aggregate ring-buffer budget for one multi-port process.
+pub const MIB: u64 = 1024 * 1024;
+pub const DEFAULT_MEMORY_FRACTION: f64 = 0.25;
+/// A limit below this cannot hold the process baseline plus one useful ring;
+/// the configuration is rejected instead of starting a capture that would stop
+/// immediately.
+pub const MIN_MEMORY_LIMIT_BYTES: u64 = 256 * MIB;
+/// Defensive upper bound when MemTotal is unavailable; an explicit limit above
+/// MemTotal is rejected when MemTotal can be read.
+pub const MAX_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * MIB;
+pub const RING_FIXED_OVERHEAD_BYTES: u64 = 128 * MIB;
+pub const RING_PER_ENGINE_RESERVE_BYTES: u64 = 80 * MIB;
+pub const RING_BUDGET_FRACTION: f64 = 0.5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLimit {
+    pub bytes: u64,
+    pub source: &'static str,
+}
+
+/// Total physical memory from `/proc/meminfo` (`MemTotal`).
+pub fn total_memory_bytes() -> Result<u64, ProbeError> {
+    let text = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|error| usage(format!("cannot read /proc/meminfo: {error}")))?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kib: u64 = rest
+            .split_whitespace()
+            .next()
+            .ok_or_else(|| usage("MemTotal has no value"))?
+            .parse()
+            .map_err(|_| usage("MemTotal is not a number"))?;
+        return Ok(kib.saturating_mul(1024));
+    }
+    Err(usage("/proc/meminfo has no MemTotal entry"))
+}
+
+/// Resolves the configured memory hard limit.
 ///
-/// Each capture port loads its own eBPF object with its own ring buffer, so
-/// the memory cost is the sum of the configured rings. Measurements for a
-/// single 128 MiB ring show ~278 MiB RSS, i.e. the ring is resident roughly
-/// twice (consumer and producer mappings) plus the process baseline. Two
-/// 128 MiB rings would therefore exceed the 512 MiB hard limit, so the
-/// aggregate ring sum is capped at 192 MiB: this allows e.g. 128+64 or
-/// 3 x 64 MiB, while 2 x 128 MiB is rejected at configuration time instead of
-/// starting a capture that would immediately hit the memory limit. The
-/// resident set is still checked against [`MEMORY_LIMIT_BYTES`] at runtime and
-/// the capture stops safely if that hard limit is crossed.
-pub const MULTI_RING_BUDGET_BYTES: u64 = 192 * 1024 * 1024;
+/// `memory_limit_mib` and `memory_limit_fraction` are mutually exclusive. With
+/// neither set the default fraction 0.25 is used. The result must be between
+/// [`MIN_MEMORY_LIMIT_BYTES`] and (when known) MemTotal.
+pub fn resolve_memory_limit(
+    mib: Option<u64>,
+    fraction: Option<f64>,
+) -> Result<MemoryLimit, ProbeError> {
+    if mib.is_some() && fraction.is_some() {
+        return Err(usage(
+            "config sets both `memory_limit_mib` and `memory_limit_fraction`; choose one",
+        ));
+    }
+
+    let total = total_memory_bytes().ok();
+    let (bytes, source) = if let Some(mib) = mib {
+        let bytes = mib
+            .checked_mul(MIB)
+            .ok_or_else(|| usage("memory_limit_mib is too large"))?;
+        if let Some(total) = total {
+            if bytes > total {
+                return Err(usage(format!(
+                    "memory_limit_mib={mib} exceeds MemTotal ({} MiB); the memory hard limit must \
+                     not be above physical memory",
+                    total / MIB
+                )));
+            }
+        }
+        (bytes, "memory_limit_mib")
+    } else {
+        let fraction_was_set = fraction.is_some();
+        let fraction = fraction.unwrap_or(DEFAULT_MEMORY_FRACTION);
+        if !fraction.is_finite() || fraction <= 0.0 || fraction > 1.0 {
+            return Err(usage(
+                "memory_limit_fraction must be greater than 0 and at most 1.0",
+            ));
+        }
+        let total = total.ok_or_else(|| {
+            usage(
+                "cannot read MemTotal from /proc/meminfo; set memory_limit_mib explicitly or fix \
+                 /proc",
+            )
+        })?;
+        let bytes = (total as f64 * fraction) as u64;
+        let source = if fraction_was_set {
+            "memory_limit_fraction"
+        } else {
+            "memory_limit_fraction(default)"
+        };
+        (bytes, source)
+    };
+
+    if bytes < MIN_MEMORY_LIMIT_BYTES {
+        return Err(usage(format!(
+            "memory limit {} is below the {} MiB safety minimum; increase memory_limit_mib/\
+             memory_limit_fraction",
+            format_bytes(bytes),
+            MIN_MEMORY_LIMIT_BYTES / MIB
+        )));
+    }
+    if bytes > MAX_MEMORY_LIMIT_BYTES {
+        return Err(usage(format!(
+            "memory limit {} exceeds the {} MiB accepted maximum",
+            format_bytes(bytes),
+            MAX_MEMORY_LIMIT_BYTES / MIB
+        )));
+    }
+    Ok(MemoryLimit { bytes, source })
+}
+
+/// Validates the optional aggregate `ring_budget_mib` override.
+///
+/// The override is an absolute cap in MiB. It must be positive and must not
+/// exceed the configured memory limit; `ring_budget_cap` then uses it instead
+/// of the memory/engine-derived formula.
+pub fn resolve_ring_budget_override(
+    mib: Option<u64>,
+    memory_limit_bytes: u64,
+) -> Result<Option<u64>, ProbeError> {
+    let Some(mib) = mib else {
+        return Ok(None);
+    };
+    if mib == 0 {
+        return Err(usage(
+            "config key `ring_budget_mib` must be greater than zero",
+        ));
+    }
+    let bytes = mib
+        .checked_mul(MIB)
+        .ok_or_else(|| usage("config key `ring_budget_mib` is too large"))?;
+    if bytes > memory_limit_bytes {
+        return Err(usage(format!(
+            "config key `ring_budget_mib` ({} MiB) exceeds the memory limit {}; the aggregate \
+             ring budget must not exceed the memory budget",
+            mib,
+            format_bytes(memory_limit_bytes)
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+/// Aggregate ring budget cap for the current memory limit.
+///
+/// `ring_budget_mib`, when set, is the explicit cap (already validated against
+/// the memory limit by the caller). Otherwise the formula is:
+/// `max(0, memory_limit - fixed_overhead - engines * per_engine) * 50%`.
+pub fn ring_budget_cap(
+    memory_limit_bytes: u64,
+    engine_count: usize,
+    ring_budget_override: Option<u64>,
+) -> u64 {
+    if let Some(override_bytes) = ring_budget_override {
+        return override_bytes;
+    }
+    let engine_reserve = (engine_count as u64).saturating_mul(RING_PER_ENGINE_RESERVE_BYTES);
+    let available = memory_limit_bytes
+        .saturating_sub(RING_FIXED_OVERHEAD_BYTES)
+        .saturating_sub(engine_reserve);
+    ((available as f64) * RING_BUDGET_FRACTION) as u64
+}
 
 /// CPU hard limit from the product budget (two cores for the whole capture
 /// process). The multi-port monitor warns above 80% and stops all ports after

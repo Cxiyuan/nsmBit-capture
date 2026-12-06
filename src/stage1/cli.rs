@@ -24,7 +24,7 @@ when --stats-json is given, a .stats.jsonl event stream for the analysis
 engine. Filtering happens in userspace; non-matching packets are not written
 but are still passed to the host.
 
-Settings may come from a TOML file (--config PATH, see nsmbit.toml.example)
+Settings may come from a TOML file (--config PATH, see nsm-cap.toml.example)
 instead of the command line. Explicit command-line flags override the file.
 Several mirror interfaces can be captured at once by adding one [[capture]]
 table per port; each port then gets its own pcapng/meta/stats files, ring
@@ -64,11 +64,11 @@ MULTI-INTERFACE
   Shared duration, max_file_size, reserve_size, ring_buffer and stats_interval
   stay at the top level. --iface/--output/--filter/--stats-json cannot be used
   with [[capture]] because they would be ambiguous. Duplicate interfaces and
-  overlapping pcapng/meta/stats paths are rejected. The aggregate ring buffer
-  of all ports is limited to 192MB (for example 128MB+64MB or 3x64MB, because
-  a ring is resident roughly twice), resident memory to 512 MiB and process
-  CPU to two cores; crossing a hard limit stops all ports safely with a
-  non-zero exit code.
+  overlapping pcapng/meta/stats paths are rejected. The sum of all port rings
+  must fit the memory/engine-derived budget (see MEMORY BUDGET) and each port
+  ring is 64MB by default or 128MB at most. Resident memory is capped by the
+  configured memory limit and process CPU to two cores; crossing a hard limit
+  stops all ports safely with a non-zero exit code.
 
 VETH DELIVERY (config file only)
   An optional [veth] table copies filtered frames to one aggregate veth per
@@ -86,7 +86,7 @@ VETH DELIVERY (config file only)
   by snaplen are forwarded and counted. archive_filter = \"veth\" (default)
   keeps the pcapng archive aligned with the engine copies; \"all\" archives
   everything. --filter and [[capture]].filter cannot be combined with [veth].
-  See nsmbit.toml.example for the full schema. A missing veth, insufficient
+  See nsm-cap.toml.example for the full schema. A missing veth, insufficient
   MTU, lost permission or full send queue disables/counts that engine path
   without blocking capture; failures are reported and produce exit code 4.
 
@@ -104,11 +104,24 @@ EXIT CODES
   5  disk full / resource limit reached / write failure
   6  internal error (the program still tried to finalise files and metadata)
 
+MEMORY BUDGET
+  `memory_limit_mib = N` or `memory_limit_fraction = F` (mutually exclusive;
+  default fraction 0.25 of MemTotal). The resolved limit must be at least
+  256 MiB and not above MemTotal. RSS above the limit stops safely with exit 5
+  and `resource_limit`, after finalising pcapng/meta/stats.
+  Multi-port ring budget = min(sum of per-port rings, (memory_limit - 128 MiB
+  fixed overhead - engines x 80 MiB) x 50%); a layout whose ring sum exceeds
+  the derived cap is rejected. `ring_budget_mib` is an optional cap override
+  within the memory limit.
+  Per-port ring buffer is 64 MiB default / 128 MiB maximum.
+  Startup and --check-config print memory_limit_bytes, engine_count,
+  ring_budget_bytes and ring_buffer_bytes.
+
 LIMITS
-  memory 512 MiB, ring buffer 64 MiB default and 128 MiB maximum, capture
-  duration 1 hour maximum, single pcapng file 10 GiB default. At least 20 GiB
-  or 10% of the output filesystem (whichever is larger) is kept free for the
-  engine, frontend and system; stop safely when the reserve is reached.
+  ring buffer 64 MiB default and 128 MiB maximum, capture duration 1 hour
+  maximum, single pcapng file 10 GiB default. At least 20 GiB or 10% of the
+  output filesystem (whichever is larger) is kept free for the engine,
+  frontend and system; stop safely when the reserve is reached.
 
 Files are created owner-only (0600).";
 
@@ -205,6 +218,20 @@ pub struct CaptureArgs {
         value_parser = parse_ring_buffer
     )]
     pub ring_buffer: u32,
+
+    /// Memory hard limit in MiB (mutually exclusive with
+    /// --memory-limit-fraction).
+    #[arg(long, value_name = "MIB", conflicts_with = "memory_limit_fraction")]
+    pub memory_limit_mib: Option<u64>,
+
+    /// Memory hard limit as a fraction of MemTotal (default 0.25).
+    #[arg(long, value_name = "FRACTION", conflicts_with = "memory_limit_mib")]
+    pub memory_limit_fraction: Option<f64>,
+
+    /// Aggregate multi-port ring budget override in MiB, within the memory
+    /// limit.
+    #[arg(long, value_name = "MIB")]
+    pub ring_budget_mib: Option<u64>,
 
     /// Free space to keep for the engine/frontend/system. Defaults to 20 GiB
     /// or 10% of the output filesystem, whichever is larger. 0 disables the

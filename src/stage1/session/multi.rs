@@ -7,9 +7,9 @@
 //!
 //! The process still enforces one aggregate budget:
 //!
-//! * the sum of the configured ring buffers is capped at
-//!   [`limits::MULTI_RING_BUDGET_BYTES`] before any capture starts;
-//! * resident memory is sampled against the 512 MiB hard limit;
+//! * the sum of the configured ring buffers is capped by the memory/engine
+//!   derived budget (`limits::ring_budget_cap`) before any capture starts;
+//! * resident memory is sampled against the configured memory hard limit;
 //! * CPU is sampled against the two-core budget and stops all ports after
 //!   three consecutive one-second samples above it;
 //! * the shared free-space reserve is re-checked for every output filesystem.
@@ -72,8 +72,25 @@ pub(super) fn run(
     veth_plan: Option<&VethPlan>,
     mut control: Option<ControlChannel>,
 ) -> Result<i32, ProbeError> {
-    let planned = plan(args, explicit, file, objects)?;
-    let ring_total = validate_ports(&planned)?;
+    let mut planned = plan(args, explicit, file, objects)?;
+    let engine_count = veth_plan.map_or(0, |plan| plan.engines.len());
+    let memory_limit_bytes = planned[0].config.memory_limit_bytes;
+    let ring_budget_cap = limits::ring_budget_cap(
+        memory_limit_bytes,
+        engine_count,
+        planned[0].config.ring_budget_override,
+    );
+    for port in &mut planned {
+        port.config.engine_count = engine_count;
+    }
+    let ring_total = validate_ports(&planned, ring_budget_cap)?;
+    // D-072: the reported ring budget is the smaller of the configured rings
+    // and the memory/engine-derived cap. Over-budget layouts are rejected
+    // above, never truncated.
+    let ring_budget_bytes = ring_total.min(ring_budget_cap);
+    for port in &mut planned {
+        port.config.ring_budget_bytes = ring_budget_bytes;
+    }
     let max_snaplen = planned
         .iter()
         .map(|port| port.config.snaplen)
@@ -90,7 +107,8 @@ pub(super) fn run(
         }
         println!(
             "config_ok ports={} mode=multi ring_buffer_bytes_total={ring_total} \
-             max_file_bytes_total={max_file_total}",
+             memory_limit_bytes={memory_limit_bytes} engine_count={engine_count} \
+             ring_budget_bytes={ring_budget_bytes} max_file_bytes_total={max_file_total}",
             planned.len()
         );
         return Ok(0);
@@ -198,6 +216,7 @@ pub(super) fn run(
                     monitor_active,
                     monitor_ports,
                     stats_interval,
+                    memory_limit_bytes,
                     monitor_control,
                 );
             });
@@ -256,8 +275,9 @@ pub(super) fn run(
     let exit_code = combine_exit_codes(&codes);
     println!(
         "capture_aggregate ports={total_ports} started={started} failed={failed} \
-         veth_failed={} ring_buffer_bytes_total={ring_total} max_file_bytes_total={max_file_total} \
-         duration_seconds={} exit_code={exit_code}",
+         veth_failed={} ring_buffer_bytes_total={ring_total} memory_limit_bytes={memory_limit_bytes} \
+         engine_count={engine_count} ring_budget_bytes={ring_budget_bytes} \
+         max_file_bytes_total={max_file_total} duration_seconds={} exit_code={exit_code}",
         u8::from(veth_failed),
         start.elapsed().as_secs()
     );
@@ -298,21 +318,21 @@ fn plan(
                 .ring_buffer
                 .clone()
                 .or_else(|| file.ring_buffer.clone()),
+            memory_limit_mib: file.memory_limit_mib,
+            memory_limit_fraction: file.memory_limit_fraction,
+            ring_budget_mib: file.ring_budget_mib,
             stats: port.stats,
             stats_path: port.stats_path.clone(),
             stats_interval: file.stats_interval,
         };
 
-        let mut config = build_config(args, explicit, Some(&synthetic)).map_err(|error| {
+        let config = build_config(args, explicit, Some(&synthetic)).map_err(|error| {
             usage(format!(
                 "capture port #{} ({}): {error}",
                 index + 1,
                 port.iface
             ))
         })?;
-        // Per-port RSS breaches must use the multi-port `resource_limit`
-        // contract instead of the single-port `error` contract.
-        config.multi_port = true;
         let object = objects
             .iter()
             .find(|candidate| candidate.bytes == config.ring_buffer_bytes)
@@ -378,7 +398,7 @@ fn reject_ambiguous_inputs(explicit: &ExplicitFlags, file: &FileConfig) -> Resul
 
 /// Rejects duplicate interfaces, colliding output/meta/stats paths and an
 /// aggregate ring buffer above the process memory budget.
-fn validate_ports(planned: &[PlannedPort]) -> Result<u64, ProbeError> {
+fn validate_ports(planned: &[PlannedPort], ring_budget_bytes: u64) -> Result<u64, ProbeError> {
     let mut ifaces = HashSet::new();
     let mut artifacts: HashMap<PathBuf, (String, String)> = HashMap::new();
     let mut ring_total = 0u64;
@@ -417,13 +437,14 @@ fn validate_ports(planned: &[PlannedPort]) -> Result<u64, ProbeError> {
         ring_total = ring_total.saturating_add(u64::from(config.ring_buffer_bytes));
     }
 
-    if ring_total > limits::MULTI_RING_BUDGET_BYTES {
+    if ring_total > ring_budget_bytes {
         return Err(usage(format!(
-            "the aggregate ring buffer across {} ports is {} but the multi-port budget is {}; \
-             lower `ring_buffer` per port (64MB/128MB) or use fewer ports",
+            "the aggregate ring buffer across {} ports is {} but the memory/engine-derived \
+             budget is {}; lower `ring_buffer` per port, raise `memory_limit_mib`/\
+             `memory_limit_fraction`, or set a higher `ring_budget_mib` within the memory limit",
             planned.len(),
             limits::format_bytes(ring_total),
-            limits::format_bytes(limits::MULTI_RING_BUDGET_BYTES)
+            limits::format_bytes(ring_budget_bytes)
         )));
     }
 
@@ -523,6 +544,7 @@ fn resource_monitor(
     active: Arc<AtomicUsize>,
     ports: Vec<MonitorPort>,
     stats_interval: Duration,
+    memory_limit_bytes: u64,
     mut control: Option<ControlChannel>,
 ) {
     let start = Instant::now();
@@ -599,12 +621,12 @@ fn resource_monitor(
             }
 
             if let Some(rss) = limits::read_rss_bytes() {
-                if rss > limits::MEMORY_LIMIT_BYTES {
+                if rss > memory_limit_bytes {
                     eprintln!(
-                        "warning: aggregate resident memory {} exceeds the {} hard limit; \
-                         stopping all capture ports safely",
+                        "warning: aggregate resident memory {} exceeds the configured hard limit \
+                         {}; stopping all capture ports safely with resource_limit",
                         limits::format_bytes(rss),
-                        limits::format_bytes(limits::MEMORY_LIMIT_BYTES)
+                        limits::format_bytes(memory_limit_bytes)
                     );
                     request_resource_stop(STOP_KIND_MEMORY);
                 }
