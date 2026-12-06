@@ -1,0 +1,61 @@
+nsm-cap 1.0.0
+=============
+
+nsm-cap is the capture component of the nsmBit project. It captures mirrored
+(SPAN) traffic with eBPF/XDP, writes pcapng plus .meta.json/.stats.jsonl, can
+fork copies to analysis-engine veths, and can be managed by the long-running
+nsm-capd supervisor over a local Unix-socket HTTP API.
+
+Package contents
+----------------
+  /usr/bin/nsm-cap          current capture CLI and daemon worker
+  /usr/bin/nsm-capd         long-running supervisor and management API
+  /usr/bin/nsmbit           deprecated compatibility wrapper for nsm-cap
+  /usr/bin/nsmbit-probe     deprecated stage-0 probe (selfcheck and PoC)
+  /etc/nsm-cap/nsm-cap.toml.example
+  /usr/share/doc/nsm-cap/README
+  /usr/share/doc/nsm-cap/USAGE
+  /usr/share/doc/nsm-cap/LICENSE
+  /usr/share/doc/nsm-cap/NOTICE
+  /usr/share/doc/nsm-cap/LICENSES/  (third-party full texts)
+  /usr/share/doc/nsm-cap/copyright
+  /usr/share/doc/nsm-cap/changelog.gz
+
+The example configuration is a Debian conffile:
+  * `dpkg -r nsm-cap` keeps /etc/nsm-cap/nsm-cap.toml.example;
+  * `dpkg --purge nsm-cap` removes it.
+The package does not install a systemd unit, does not enable a service and
+does not start capture automatically. Packaged binaries are not setuid.
+
+Configuration
+-------------
+Copy /etc/nsm-cap/nsm-cap.toml.example to a private 0600 file and edit it.
+Typical paths:
+  /etc/nsm-cap/nsm-cap.toml
+  status/session files under the configured output directory
+
+Foreground capture (unchanged stage-1 CLI):
+  sudo nsm-cap capture --config /etc/nsm-cap/nsm-cap.toml --check-config
+  sudo nsm-cap capture --config /etc/nsm-cap/nsm-cap.toml
+
+Supervised capture and local API:
+  sudo nsm-capd --config /etc/nsm-cap/nsm-cap.toml
+  # default socket: /run/nsm-cap/nsm-capd.sock (directory 0700, socket 0600)
+
+Capture with XDP requires root or the equivalent capabilities (CAP_BPF,
+CAP_NET_ADMIN, CAP_PERFMON and access to the selected interface). nsm-capd
+itself does not elevate the worker; run it with the privileges the capture
+needs. The management socket only accepts the user that started nsm-capd (or
+root) on the local machine.
+
+Upgrades and support
+--------------------
+License: All rights reserved (proprietary, not open source).
+Public visibility of this repository does not grant any rights.
+
+The proprietary terms are in /usr/share/doc/nsm-cap/LICENSE; third-party
+components and their full license texts are listed in
+/usr/share/doc/nsm-cap/NOTICE and /usr/share/doc/nsm-cap/LICENSES/.
+This package is built from https://github.com/Cxiyuan/nsmBit-capture at version
+1.0.0. Ubuntu 26.04 amd64 is the target platform, not yet verified; Linux 5.18
+or newer is required for XDP.

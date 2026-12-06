@@ -1,0 +1,8 @@
+nsm-cap (1.0.0) unstable; urgency=medium
+
+  * Release 1.0.0: nsm-cap foreground capture CLI, nsm-capd supervisor and
+    local Unix-socket API, configuration editing and hot reload, multi-port
+    capture, new session file naming, enhanced userspace filter, and the
+    deprecated nsmbit/nsmbit-probe compatibility binaries.
+
+ -- nsmBit project <maintainers@nsmbit.invalid>  Sun, 06 Dec 2026 00:00:00 +0000
