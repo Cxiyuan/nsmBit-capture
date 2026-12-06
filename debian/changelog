@@ -1,4 +1,4 @@
-nsm-cap (1.0.0) UNRELEASED; urgency=medium
+nsm-cap (1.0.0) unstable; urgency=medium
 
   * Release 1.0.0: nsm-cap foreground capture CLI, nsm-capd supervisor and
     local Unix-socket API, configuration editing and hot reload, multi-port

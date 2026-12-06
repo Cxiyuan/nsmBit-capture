@@ -22,6 +22,10 @@ override_dh_auto_install:
 	install -Dm644 packaging/USAGE $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/USAGE
 	install -Dm644 LICENSE $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/LICENSE
 	install -Dm644 NOTICE $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/NOTICE
+	install -Dm644 LICENSES/MIT.txt $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/LICENSES/MIT.txt
+	install -Dm644 LICENSES/Apache-2.0.txt $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/LICENSES/Apache-2.0.txt
+	install -Dm644 LICENSES/BSD-2-Clause.txt $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/LICENSES/BSD-2-Clause.txt
+	install -Dm644 LICENSES/LGPL-2.1-only.txt $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/LICENSES/LGPL-2.1-only.txt
 
 override_dh_auto_clean:
 	rm -rf target

@@ -17,6 +17,7 @@ Package contents
   /usr/share/doc/nsm-cap/USAGE
   /usr/share/doc/nsm-cap/LICENSE
   /usr/share/doc/nsm-cap/NOTICE
+  /usr/share/doc/nsm-cap/LICENSES/  (third-party full texts)
 
 The package does not install a systemd unit, does not enable a service and
 does not start capture automatically. Packaged binaries are not setuid.
@@ -44,7 +45,12 @@ root) on the local machine.
 
 Upgrades and support
 --------------------
-The proprietary license and third-party notices are in LICENSE and NOTICE.
+License: All rights reserved (proprietary, not open source).
+Public visibility of this repository does not grant any rights.
+
+The proprietary terms are in /usr/share/doc/nsm-cap/LICENSE; third-party
+components and their full license texts are listed in
+/usr/share/doc/nsm-cap/NOTICE and /usr/share/doc/nsm-cap/LICENSES/.
 This package is built from https://github.com/Cxiyuan/nsmBit-capture at version
 1.0.0. Ubuntu 26.04 amd64 is the target platform; Linux 5.18 or newer is
 required for XDP.

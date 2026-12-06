@@ -6,9 +6,10 @@ Comment: Proprietary software; see /usr/share/doc/nsm-cap/LICENSE and NOTICE.
 Files: *
 Copyright: 2026 nsmBit project
 License: Proprietary
- All rights reserved. This software is proprietary and confidential. No
+ All rights reserved. This software is proprietary, not open source; public
+ visibility of the repository or binary package does not grant any rights. No
  license or right is granted except by a separate written agreement with the
  copyright holder; use, copying, modification and distribution are prohibited
  without such an agreement. See /usr/share/doc/nsm-cap/LICENSE for the full
  terms. Third-party components remain under their own licenses; see
- /usr/share/doc/nsm-cap/NOTICE.
+ /usr/share/doc/nsm-cap/NOTICE and /usr/share/doc/nsm-cap/LICENSES/.
