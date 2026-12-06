@@ -25,11 +25,12 @@ use crate::error::{internal, io as io_error, ProbeError};
 
 /// Maximum control message size. Kept equal to the HTTP body limit so a
 /// configuration accepted by `PUT /config` can always be sent to the worker.
-const MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct ControlChannel {
     fd: OwnedFd,
     pending: Vec<u8>,
+    discarding_oversized: bool,
 }
 
 /// Current UNIX epoch time in milliseconds, used for request deadlines.
@@ -55,6 +56,7 @@ impl ControlChannel {
         Ok(Self {
             fd: owned,
             pending: Vec::new(),
+            discarding_oversized: false,
         })
     }
 
@@ -70,10 +72,29 @@ impl ControlChannel {
                 unsafe { libc::read(self.fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
             if read > 0 {
                 self.pending.extend_from_slice(&chunk[..read as usize]);
-                if self.pending.len() > MAX_BUFFER_BYTES {
-                    return Err(internal(
-                        "control channel message exceeds the 1 MiB protocol limit",
-                    ));
+                if self.discarding_oversized {
+                    if let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+                        self.pending.drain(..=position);
+                        self.discarding_oversized = false;
+                    } else {
+                        self.pending.clear();
+                    }
+                    continue;
+                }
+                if self.pending.len() > MAX_MESSAGE_BYTES {
+                    if let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+                        self.pending.drain(..=position);
+                    } else {
+                        self.pending.clear();
+                        self.discarding_oversized = true;
+                    }
+                    // Reject only this message. Never terminate a running
+                    // capture because one control request was too large.
+                    eprintln!(
+                        "warning: discarded a control message larger than the {MAX_MESSAGE_BYTES}-byte \
+                         protocol limit; capture continues"
+                    );
+                    continue;
                 }
                 continue;
             }
@@ -101,12 +122,18 @@ impl ControlChannel {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let value: Value = serde_json::from_slice(line).map_err(|error| {
-                internal(format!(
-                    "invalid JSON on the control channel: {error}; the worker keeps the current \
-                     configuration"
-                ))
-            })?;
+            let value: Value = match serde_json::from_slice(line) {
+                Ok(value) => value,
+                Err(error) => {
+                    // A malformed request must not take down capture; skip the
+                    // line and keep the current configuration.
+                    eprintln!(
+                        "warning: ignoring invalid JSON on the control channel: {error}; capture \
+                         continues"
+                    );
+                    continue;
+                }
+            };
             messages.push(value);
         }
         Ok(messages)

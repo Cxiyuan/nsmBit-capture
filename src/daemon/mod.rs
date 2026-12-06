@@ -21,7 +21,7 @@ pub mod api;
 pub mod http;
 pub mod worker;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::error::{internal, io as io_error, usage, ProbeError};
+use crate::private_file;
 use crate::stage1::config::FileConfig;
 use crate::stage1::hot::{self, Effective, SessionPaths};
 use crate::stage1::meta::write_json_atomic;
@@ -187,6 +188,52 @@ struct SpawnRequest {
     reply: mpsc::SyncSender<Result<worker::Worker, String>>,
 }
 
+/// Immutable configuration snapshot handed to one worker.
+///
+/// The file is 0600 in the daemon run directory and removed when the start
+/// request finishes (the worker reads it before `ready`). Reloads carry the
+/// current daemon-persisted text inline, so the removed snapshot is never
+/// needed again.
+struct SessionSnapshot {
+    path: PathBuf,
+}
+
+impl SessionSnapshot {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SessionSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn create_session_snapshot(
+    run_dir: &Path,
+    session_id: &str,
+    text: &str,
+) -> Result<SessionSnapshot, ApiError> {
+    let target = run_dir.join(format!("session-{session_id}.toml"));
+    let (mut file, path) = private_file::create_private_temp(&target).map_err(|error| {
+        ApiError::internal(format!(
+            "cannot create the configuration snapshot for session {session_id}: {error}"
+        ))
+    })?;
+    let snapshot = SessionSnapshot { path };
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "cannot write the configuration snapshot for session {session_id}: {error}"
+            ))
+        })?;
+    drop(file);
+    Ok(snapshot)
+}
+
 pub struct Daemon {
     pub options: DaemonOptions,
     daemon_pid: u32,
@@ -303,13 +350,24 @@ impl Daemon {
     }
 
     /// Starts a new capture session.
+    ///
+    /// The configuration is read, validated and snapshotted while holding the
+    /// config-write lock; the worker receives that immutable snapshot, so a
+    /// concurrent PUT or external editor cannot change what this session
+    /// starts with.
     pub fn start(&self) -> Result<Value, ApiError> {
+        let _guard = self.lock_config_write();
+        self.start_locked()
+    }
+
+    fn start_locked(&self) -> Result<Value, ApiError> {
         let text = self.read_config_text()?;
         let (_, effective) = self.parse_config(&text)?;
 
         let session_id = new_session_id_utc();
         let session = build_session_record(&effective, &session_id);
         self.ensure_session_files_absent(&session)?;
+        let snapshot = create_session_snapshot(&self.options.run_dir, &session_id, &text)?;
 
         // Reap a worker that exited between API calls so `start` follows the
         // documented idle/failed rule instead of racing the monitor thread.
@@ -322,7 +380,7 @@ impl Daemon {
             ));
         }
         {
-            let mut state = self.lock_state();
+            let state = self.lock_state();
             if matches!(
                 state.phase,
                 Phase::Starting | Phase::Running | Phase::Stopping
@@ -332,6 +390,22 @@ impl Daemon {
                     state.phase.as_str()
                 )));
             }
+        }
+        // Starting a new session is also the point where a stale `running`
+        // metadata document from an abnormal previous exit is repaired (#27
+        // item 9). Doing it before the session record is replaced keeps the
+        // previous meta path available and leaves a crash snapshot observable
+        // until the operator starts again.
+        let previous_session = self.lock_state().session.clone();
+        if let Some(previous) = previous_session {
+            mark_session_failed(
+                &previous,
+                "previous capture worker did not finalise its metadata (possible SIGKILL); \
+                 nsm-capd marked the stale running document failed before the new session",
+            );
+        }
+        {
+            let mut state = self.lock_state();
             state.phase = Phase::Starting;
             state.since = SystemTime::now();
             state.session = Some(session.clone());
@@ -341,7 +415,7 @@ impl Daemon {
 
         let (reply, response) = mpsc::sync_channel(1);
         let request = SpawnRequest {
-            config_path: self.options.config_path.clone(),
+            config_path: snapshot.path().to_path_buf(),
             session_id: session_id.clone(),
             reply,
         };
@@ -418,6 +492,8 @@ impl Daemon {
             Some(status) => {
                 self.api_stop.store(false, Ordering::SeqCst);
                 let mut state = self.lock_state();
+                let session = state.session.clone();
+                let failed = !status.success();
                 if status.success() {
                     state.phase = Phase::Idle;
                     state.last_error = None;
@@ -427,6 +503,14 @@ impl Daemon {
                 }
                 state.since = SystemTime::now();
                 drop(state);
+                if failed {
+                    if let Some(session) = session.as_ref() {
+                        mark_session_failed(
+                            session,
+                            &format!("capture worker exited with {status} while stopping"),
+                        );
+                    }
+                }
                 drop(worker_guard);
                 Ok(self.status_json())
             }
@@ -449,13 +533,17 @@ impl Daemon {
     }
 
     /// Stops the current session (if any) and starts a fresh one.
+    ///
+    /// The config-write lock spans stop + snapshot + start, so no PUT can land
+    /// between the old session ending and the new one being captured.
     pub fn restart(&self) -> Result<Value, ApiError> {
+        let _guard = self.lock_config_write();
         match self.stop() {
             Ok(_) => {}
             Err(error) if error.code == "state_conflict" => {}
             Err(error) => return Err(error),
         }
-        self.start()
+        self.start_locked()
     }
 
     /// Applies a configuration text to the running worker.
@@ -464,6 +552,7 @@ impl Daemon {
     /// caller decides whether the text is persisted; the worker keeps the old
     /// configuration in both the invalid and restart-required cases.
     pub fn reload_text(&self, text: &str) -> Result<ReloadResult, ApiError> {
+        ensure_control_message_size(text)?;
         let (_file, _effective) = self.parse_config(text)?;
 
         let mut worker_guard = self.lock_worker();
@@ -544,26 +633,23 @@ impl Daemon {
     }
 
     fn reap_dead_worker(&self) -> Result<(), ApiError> {
-        let status = {
-            let mut guard = self.lock_worker();
-            match guard.as_mut() {
-                Some(worker) => match worker.try_wait() {
-                    Ok(Some(status)) => Some(status),
-                    Ok(None) => None,
-                    Err(error) => {
-                        return Err(ApiError::internal(format!(
-                            "cannot inspect the capture worker: {error}"
-                        )));
-                    }
-                },
-                None => None,
-            }
+        let mut guard = self.lock_worker();
+        let status = match guard.as_mut() {
+            Some(worker) => match worker.try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => None,
+                Err(error) => {
+                    return Err(ApiError::internal(format!(
+                        "cannot inspect the capture worker: {error}"
+                    )));
+                }
+            },
+            None => None,
         };
         if let Some(status) = status {
-            {
-                let mut guard = self.lock_worker();
-                let _ = guard.take();
-            }
+            let _ = guard.take();
+            // Keep the worker lock while updating state so a concurrent start
+            // cannot replace the session record between reaping and this exit.
             self.on_worker_exit(status);
         }
         Ok(())
@@ -573,6 +659,7 @@ impl Daemon {
     /// the file system. Used by `PUT /nsm-cap/v1/config` before its temp file
     /// exists, so an invalid edit never creates anything.
     pub fn validate_config(&self, text: &str) -> Result<(), ApiError> {
+        ensure_control_message_size(text)?;
         self.parse_config(text).map(|_| ())
     }
 
@@ -614,9 +701,17 @@ impl Daemon {
 
     fn on_worker_exit(&self, status: std::process::ExitStatus) {
         let requested = self.api_stop.swap(false, Ordering::SeqCst);
+        let session = self.lock_state().session.clone();
+        let duration_completed = !requested
+            && status.success()
+            && session
+                .as_ref()
+                .is_some_and(session_completed_by_duration);
+        let normal_exit = (requested && status.success()) || duration_completed;
+
         let mut state = self.lock_state();
         let previous = state.phase;
-        if requested && status.success() {
+        if normal_exit {
             state.phase = Phase::Idle;
             state.last_error = None;
         } else if requested || previous == Phase::Stopping {
@@ -647,6 +742,59 @@ impl Daemon {
 pub struct ReloadResult {
     pub applied: Vec<String>,
     pub restart_required: Vec<String>,
+}
+
+/// True when every port finished normally because its duration elapsed.
+///
+/// A normal duration completion exits zero, exactly like an API stop; the
+/// metadata's `exit_reason` is the only reliable discriminator (#27 item 7).
+fn session_completed_by_duration(session: &SessionRecord) -> bool {
+    !session.ports.is_empty()
+        && session.ports.iter().all(|port| {
+            std::fs::read(&port.paths.meta)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|value| {
+                    value.get("status").and_then(Value::as_str) == Some("finished")
+                        && value.get("exit_reason").and_then(Value::as_str) == Some("duration")
+                })
+        })
+}
+
+/// Replaces a stale `status: "running"` metadata document after an abnormal
+/// worker exit (for example SIGKILL) so an engine cannot wait forever (#27
+/// item 9). Finished documents are left untouched.
+fn mark_session_failed(session: &SessionRecord, message: &str) {
+    for port in &session.ports {
+        let path = &port.paths.meta;
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if value.get("status").and_then(Value::as_str) != Some("running") {
+            continue;
+        }
+        value["status"] = json!("finished");
+        value["exit_reason"] = json!("error");
+        value["error"] = json!(message);
+        value["end_time_utc"] = json!(sysinfo::format_utc(SystemTime::now()));
+        match serde_json::to_vec(&value) {
+            Ok(bytes) => {
+                if let Err(error) = write_json_atomic(path, &bytes) {
+                    eprintln!(
+                        "warning: cannot clear stale running metadata {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+            Err(error) => eprintln!(
+                "warning: cannot serialise stale metadata {}: {error}",
+                path.display()
+            ),
+        }
+    }
 }
 
 fn session_json(session: &SessionRecord) -> Value {
@@ -718,6 +866,34 @@ fn string_list(value: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Rejects a configuration whose JSON-escaped control message would exceed the
+/// shared 2 MiB limit.
+///
+/// HTTP limits the raw TOML body; JSON escaping (quotes, backslashes, control
+/// characters) can make the same document larger on the control socket. Check
+/// the encoded request with the real envelope before writing a temp file or
+/// touching the worker, so a legal HTTP body cannot kill capture with a worker
+/// protocol error.
+fn ensure_control_message_size(text: &str) -> Result<(), ApiError> {
+    let probe = json!({
+        "op": "reload",
+        "config": text,
+        "request_id": u64::MAX,
+        "deadline_ms": u64::MAX,
+    });
+    let encoded = serde_json::to_vec(&probe)
+        .map_err(|error| ApiError::internal(format!("cannot size the reload request: {error}")))?;
+    if encoded.len().saturating_add(1) > crate::stage1::control::MAX_MESSAGE_BYTES {
+        return Err(ApiError::invalid_config(format!(
+            "configuration is too large after JSON escaping: {} bytes exceeds the {} byte \
+             control-message limit; shorten comments/strings or split the configuration",
+            encoded.len().saturating_add(1),
+            crate::stage1::control::MAX_MESSAGE_BYTES
+        )));
+    }
+    Ok(())
 }
 
 /// UTC session identifier: `YYYYMMDDTHHMMSSZ-<6 hex>`, as specified in 06 §6.
@@ -1022,27 +1198,25 @@ fn spawn_monitor(daemon: Arc<Daemon>) -> std::thread::JoinHandle<()> {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
-            let exited = {
-                let mut guard = daemon.lock_worker();
-                let status = match guard.as_mut() {
-                    Some(worker) => match worker.try_wait() {
-                        Ok(Some(status)) => Some(status),
-                        Ok(None) => None,
-                        Err(error) => {
-                            eprintln!("warning: cannot poll the capture worker: {error}");
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                match status {
-                    Some(status) => guard.take().map(|worker| (worker, status)),
-                    None => None,
-                }
+            let mut guard = daemon.lock_worker();
+            let status = match guard.as_mut() {
+                Some(worker) => match worker.try_wait() {
+                    Ok(Some(status)) => Some(status),
+                    Ok(None) => None,
+                    Err(error) => {
+                        eprintln!("warning: cannot poll the capture worker: {error}");
+                        None
+                    }
+                },
+                None => None,
             };
-            if let Some((worker, status)) = exited {
-                drop(worker);
+            if let Some(status) = status {
+                let worker = guard.take();
+                // Keep the worker lock across the state update so a concurrent
+                // start cannot install a new session before this exit is
+                // attributed to the old one.
                 daemon.on_worker_exit(status);
+                drop(worker);
             }
         })
         .expect("cannot start the nsm-capd monitor thread")
