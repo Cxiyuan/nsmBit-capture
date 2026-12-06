@@ -44,6 +44,8 @@ jobs:
           umask 077
           echo "host=$(hostname)"
           echo "user=$(id -un) uid=$(id -u)"
+          kernel="$(uname -r)"
+          echo "kernel=${kernel}"
           . /etc/os-release
           echo "os=${PRETTY_NAME:-unknown} id=${ID:-unknown} version=${VERSION_ID:-unknown}"
           if [ "${ID:-}" != "ubuntu" ]; then
@@ -54,7 +56,6 @@ jobs:
             echo "::error::This workflow must run on Ubuntu 26.04; found VERSION_ID='${VERSION_ID:-}'."
             exit 1
           fi
-          kernel="$(uname -r)"
           kernel_base="${kernel%%-*}"
           major="${kernel_base%%.*}"
           rest="${kernel_base#*.}"
