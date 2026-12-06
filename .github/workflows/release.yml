@@ -203,6 +203,14 @@ jobs:
 
           control_tar="$RUNNER_TEMP/nsm-cap-control.tar"
           dpkg-deb --ctrl-tarfile "$deb" > "$control_tar"
+          if ! conffiles_entry="$(tar -tf "$control_tar" | grep -E '^(\./)?conffiles$')"; then
+            echo "::error::package control archive has no conffiles entry; /etc/nsm-cap/nsm-cap.toml.example must be a conffile"
+            exit 1
+          fi
+          conffiles_path="$RUNNER_TEMP/nsm-cap-conffiles.txt"
+          tar -xOf "$control_tar" "$conffiles_entry" > "$conffiles_path"
+          tee "$artifacts/dpkg-conffiles.txt" < "$conffiles_path" >/dev/null
+          grep -qx "/etc/nsm-cap/nsm-cap.toml.example" "$conffiles_path"
           for script in preinst postinst prerm postrm; do
             if tar -tf "$control_tar" | grep -Eq "^(\./)?${script}$"; then
               echo "::error::package must not ship maintainer script $script (no auto-start/no service)"

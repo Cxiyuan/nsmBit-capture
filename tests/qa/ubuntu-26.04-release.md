@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v0.1（2026-12-06） |
+| 文档版本 | v0.2（2026-12-06） |
 | 状态 | **未执行（缺 runner）**：`ubuntu-26.04` self-hosted runner 尚未提供；workflow 只提交，未触发。本文件定义命令、预期与判定，不代表任何用例已通过 |
 | 所有者 | tester |
 | 关联 | PR #38（`feat/FP-REL.1-deb-packaging`；打包基线 `f7d2c43`，后续 license clarity 提交增加 `LICENSES/`）；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
@@ -108,6 +108,7 @@ dpkg-deb -f nsm-cap_1.0.0_amd64.deb Package        # nsm-cap
 dpkg-deb -f nsm-cap_1.0.0_amd64.deb Version        # 1.0.0
 dpkg-deb -f nsm-cap_1.0.0_amd64.deb Architecture   # amd64
 dpkg-deb -f nsm-cap_1.0.0_amd64.deb Depends
+dpkg-deb --ctrl-tarfile nsm-cap_1.0.0_amd64.deb | tar -xO ./conffiles
 ```
 
 判定：
@@ -131,6 +132,7 @@ dpkg-deb -f nsm-cap_1.0.0_amd64.deb Depends
 - `/usr/share/doc/nsm-cap/LICENSES/` 可选；如果存在，只允许且必须包含
   `Apache-2.0.txt`、`BSD-2-Clause.txt`、`LGPL-2.1-only.txt`、`MIT.txt` 四个文件，
   且非空、0644。不存在时不判失败（T-REL-1 只要求 README/USAGE/LICENSE/NOTICE/变更说明）。
+- `DEBIAN/conffiles` 必须包含 `/etc/nsm-cap/nsm-cap.toml.example`：`dpkg -r` 保留该 conffile，只有 `dpkg --purge` 删除。
 - 不允许出现其他未声明的文件；不允许 `preinst/postinst/prerm/postrm`；不安装 systemd unit/init 脚本；不自动启动服务。
 - `nsmbit` 是 `nsm-cap` 的兼容别名/包装；`nsmbit-probe` 保留原 stage-0 探针（D-066 选择 A），不改成 `nsm-cap`。
 
@@ -213,17 +215,19 @@ curl -s --unix-socket <sock> -X POST http://localhost/nsm-cap/v1/capture/stop
 # 先在 /etc/nsm-cap 放一个不属于包的文件（测试脚本用唯一文件名）
 sudo dpkg -r nsm-cap
 test ! -e /usr/bin/nsm-cap
-test ! -e /etc/nsm-cap/nsm-cap.toml.example
+test -e /etc/nsm-cap/nsm-cap.toml.example      # conffile 保留
 test -e /etc/nsm-cap/qa-user-keep-<pid>.toml
 sudo dpkg -i nsm-cap_1.0.0_amd64.deb
 sudo dpkg --purge nsm-cap
+test ! -e /etc/nsm-cap/nsm-cap.toml.example    # 只有 purge 删除 conffile
+test -e /etc/nsm-cap/qa-user-keep-<pid>.toml
 ```
 
 判定：
 
-- `dpkg -r` 后包状态为 `deinstall ok config-files` 或已完全不再注册（当前包没有 conffiles，后者是正常结果）；包内二进制/样例移除；非包文件保留且哈希不变。
-- 重装后状态 `install ok installed 1.0.0`；二进制恢复；非包文件仍保留且哈希不变。
-- `dpkg --purge` 后包不再注册，包内文件移除；非包文件仍保留（测试结束由脚本删除）。
+- `dpkg -r` 后包状态必须为 `deinstall ok config-files`；包内二进制/文档移除；`/etc/nsm-cap/nsm-cap.toml.example` 作为 conffile **保留**且 0644；非包用户文件保留且哈希不变。
+- 重装后状态 `install ok installed 1.0.0`；二进制和 conffile 样例恢复；非包用户文件仍保留且哈希不变。
+- `dpkg --purge` 后包不再注册，conffile 样例删除；非包用户文件仍保留（测试结束由脚本删除）。
 - 不使用 `--force-*` 跳过依赖或掩盖删除失败。
 
 ## 4. 用例与判定矩阵
@@ -233,7 +237,7 @@ sudo dpkg --purge nsm-cap
 | 26.04-REL-01 | 预检 OS/内核/权限/工具 | `ID=ubuntu`、`VERSION_ID=26.04`、kernel >=5.18、root/sudo、工具齐全 | workflow 日志 |
 | 26.04-REL-02 | 26.04 源码树构建 deb | `dpkg-checkbuilddeps` + `dpkg-buildpackage` 退出 0，产物 `nsm-cap_1.0.0_amd64.deb` | `dpkg-checkbuilddeps.log`、`dpkg-buildpackage.log` |
 | 26.04-REL-03 | deb 元数据/依赖 | Package/Version/Architecture 精确；Depends 含 libc6，不含 libelf/zlib/libclang | `dpkg-deb-info.txt` |
-| 26.04-REL-04 | deb 内容/无服务脚本 | 核心文件清单精确匹配；`LICENSES/` 只允许四个已知第三方全文；无 preinst/postinst/prerm/postrm/systemd | `dpkg-deb-contents.txt` |
+| 26.04-REL-04 | deb 内容/无服务脚本 | 核心文件清单精确匹配；`LICENSES/` 只允许四个已知第三方全文；conffiles 含 `/etc/nsm-cap/nsm-cap.toml.example`；无 preinst/postinst/prerm/postrm/systemd | `dpkg-deb-contents.txt`、`dpkg-conffiles.txt` |
 | 26.04-REL-05 | 安装/版本 | `dpkg -i` 0；状态 `install ok installed 1.0.0` | `dpkg-install.log`、`versions.txt` |
 | 26.04-REL-06 | 四个二进制/别名 | `nsm-cap`/`nsm-capd`/`nsmbit`/`nsmbit-probe` 的 `--version` 显示名和版本正确 | `versions.log` |
 | 26.04-REL-07 | 文件权限/无 setuid | 二进制 0755、文档 0644、无 setuid、无 service | 脚本日志 |
@@ -245,8 +249,8 @@ sudo dpkg --purge nsm-cap
 | 26.04-REL-13 | API start/stop + 抓包 | start 200/running；stop 200/idle；25 包 pcapng/meta 正确 | `daemon/status-running.json`、`daemon/status-stopped.json`、daemon pcapng/meta |
 | 26.04-REL-14 | 重复 stop | 409 `state_conflict`，daemon 仍可用 | 脚本日志 |
 | 26.04-REL-15 | daemon SIGTERM | 退出码 0，socket/PID 清理 | `daemon/nsm-capd.log` |
-| 26.04-REL-16 | 卸载保留用户文件 | `dpkg -r` 后（`config-files` 或不再注册）非包文件哈希不变 | `dpkg-remove.log`、`uninstall-reinstall-summary.txt` |
-| 26.04-REL-17 | 重装/清理 | 重装 1.0.0；`dpkg --purge` 后无残留包文件 | `dpkg-reinstall.log`、`dpkg-purge.log` |
+| 26.04-REL-16 | 卸载保留 conffile/用户文件 | `dpkg -r` 后状态 `config-files`；conffile 样例保留；非包文件哈希不变 | `dpkg-remove.log`、`uninstall-reinstall-summary.txt` |
+| 26.04-REL-17 | 重装/清理 | 重装恢复二进制和 conffile；`dpkg --purge` 删除 conffile，非包用户文件保留 | `dpkg-reinstall.log`、`dpkg-purge.log` |
 | 26.04-REL-18 | 产物上传 | deb、SHA256、日志、pcapng/meta 作为 Actions artifact 可下载 | workflow run artifacts |
 
 ## 5. 明确不测项（本轮）
@@ -306,3 +310,4 @@ workflow run 的 artifacts：
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v0.1 | 2026-12-06 | 初稿：新增 26.04 deb 构建/安装/抓包/API/卸载验证流水线用例；明确仅在 `workflow_dispatch` + self-hosted `ubuntu-26.04` 运行；记录“未执行（缺 runner）”与不测项 |
+| v0.2 | 2026-12-06 | 修正 conffile 语义：`/etc/nsm-cap/nsm-cap.toml.example` 由 debhelper 注册为 conffile，`dpkg -r` 保留、只有 `dpkg --purge` 删除；workflow 增加 conffiles 包内容检查；脚本/文档同步；LICENSES 检查对齐开发最新四个文件 |

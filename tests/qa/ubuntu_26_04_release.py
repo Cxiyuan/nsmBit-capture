@@ -15,9 +15,9 @@ What it checks, in order:
     packets, independent pcapng parsing and `tcpdump` open check;
   * `nsm-capd` start/stop, `/nsm-cap/v1/status` and `/version` over the Unix
     socket, API start/stop of a veth session, 409 on duplicate stop, SIGTERM;
-  * `dpkg -r` keeps an unrelated user file under `/etc/nsm-cap`, reinstall
-    restores the binaries without touching it, then `dpkg --purge` leaves no
-    package files.
+  * `dpkg -r` keeps the packaged conffile and an unrelated user file under
+    `/etc/nsm-cap`; reinstall restores the binaries; `dpkg --purge` removes the
+    conffile but leaves the unrelated user file, then the test removes it.
 
 There is no skip path and no soft assertion: every unmet expectation raises and
 the workflow stays red. Evidence is written with mode 0600 under --artifacts and
@@ -925,12 +925,16 @@ def uninstall_reinstall(deb, artifacts):
     }
     try:
         cmd(["dpkg", "-r", "nsm-cap"], log_path=logs["remove"])
-        # The package has no conffiles, so it is normal for dpkg -r to leave
-        # either "deinstall ok config-files" or no package registration at all.
+        # debhelper registers the packaged /etc sample as a conffile. dpkg -r
+        # must therefore keep it and leave the package in config-files state;
+        # only dpkg --purge may delete it.
         after_remove = package_status()
         check(
-            after_remove in (None, "deinstall ok config-files"),
-            "dpkg -r left unexpected package state {!r}".format(after_remove),
+            after_remove == "deinstall ok config-files",
+            "dpkg -r left unexpected package state {!r}; the packaged "
+            "/etc/nsm-cap/nsm-cap.toml.example should be a retained conffile".format(
+                after_remove
+            ),
         )
         check(
             not os.path.exists("/usr/bin/nsm-cap"),
@@ -940,10 +944,12 @@ def uninstall_reinstall(deb, artifacts):
             not os.path.exists("/usr/bin/nsm-capd"),
             "dpkg -r left /usr/bin/nsm-capd installed",
         )
+        conffile = "/etc/nsm-cap/nsm-cap.toml.example"
         check(
-            not os.path.exists("/etc/nsm-cap/nsm-cap.toml.example"),
-            "dpkg -r left the packaged example configuration",
+            os.path.isfile(conffile),
+            "dpkg -r removed the packaged conffile {}".format(conffile),
         )
+        assert_mode(conffile, 0o644, "retained conffile")
         check(
             os.path.isfile(user_path),
             "dpkg -r deleted an unrelated user file under /etc/nsm-cap",
@@ -972,6 +978,11 @@ def uninstall_reinstall(deb, artifacts):
         check(os.path.isfile("/usr/bin/nsm-cap"), "reinstall did not restore nsm-cap")
         check(os.path.isfile("/usr/bin/nsm-capd"), "reinstall did not restore nsm-capd")
         check(
+            os.path.isfile(conffile),
+            "reinstall did not restore the packaged conffile {}".format(conffile),
+        )
+        assert_mode(conffile, 0o644, "restored conffile")
+        check(
             sha256_file(user_path) == before,
             "reinstall changed the unrelated user file under /etc/nsm-cap",
         )
@@ -992,8 +1003,8 @@ def uninstall_reinstall(deb, artifacts):
             "dpkg --purge left /usr/bin/nsm-cap installed",
         )
         check(
-            not os.path.exists("/etc/nsm-cap/nsm-cap.toml.example"),
-            "dpkg --purge left the packaged example configuration",
+            not os.path.exists(conffile),
+            "dpkg --purge left the packaged conffile {}".format(conffile),
         )
         check(
             os.path.isfile(user_path),
