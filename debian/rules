@@ -1,0 +1,27 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	@:
+
+override_dh_auto_build:
+	cargo build --release --locked --bin nsm-cap --bin nsm-capd --bin nsmbit --bin nsmbit-probe
+
+override_dh_auto_test:
+	@echo "upstream tests run in GitHub Actions; the dpkg build does not run root/XDP/netns tests"
+
+override_dh_auto_install:
+	install -Dm755 target/release/nsm-cap $(CURDIR)/debian/nsm-cap/usr/bin/nsm-cap
+	install -Dm755 target/release/nsm-capd $(CURDIR)/debian/nsm-cap/usr/bin/nsm-capd
+	install -Dm755 target/release/nsmbit $(CURDIR)/debian/nsm-cap/usr/bin/nsmbit
+	install -Dm755 target/release/nsmbit-probe $(CURDIR)/debian/nsm-cap/usr/bin/nsmbit-probe
+	install -Dm644 nsm-cap.toml.example $(CURDIR)/debian/nsm-cap/etc/nsm-cap/nsm-cap.toml.example
+	install -Dm644 packaging/README $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/README
+	install -Dm644 packaging/USAGE $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/USAGE
+	install -Dm644 LICENSE $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/LICENSE
+	install -Dm644 NOTICE $(CURDIR)/debian/nsm-cap/usr/share/doc/nsm-cap/NOTICE
+
+override_dh_auto_clean:
+	rm -rf target

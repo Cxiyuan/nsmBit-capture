@@ -1,0 +1,70 @@
+Third-Party Notices for nsm-cap 1.0.0
+
+The nsm-cap package is proprietary software; see LICENSE. It includes or links
+the third-party components listed below. Those components remain under their
+own licenses; the proprietary license does not restrict rights granted by the
+third-party licenses for those components.
+
+Direct Rust dependencies (versions pinned in Cargo.lock)
+--------------------------------------------------------
+aya 0.14.0 (including aya-obj 0.3.0)
+    License: MIT OR Apache-2.0
+    Copyright: the aya-rs contributors
+    https://github.com/aya-rs/aya
+
+clap 4.6.10 (including clap_builder 4.6.10 and clap_derive 4.6.9)
+    License: MIT OR Apache-2.0
+    Copyright: the clap contributors
+    https://github.com/clap-rs/clap
+
+serde 1.0.229 (including serde_derive)
+    License: MIT OR Apache-2.0
+    Copyright: the serde contributors
+    https://github.com/serde-rs/serde
+
+serde_json 1.0.154
+    License: MIT OR Apache-2.0
+    Copyright: the serde_json contributors
+    https://github.com/serde-rs/json
+
+toml 0.8.23 (including its toml_edit/toml_datetime/toml_write components)
+    License: MIT OR Apache-2.0
+    Copyright: the toml-rs contributors
+    https://github.com/toml-rs/toml
+
+libc 0.2.191
+    License: MIT OR Apache-2.0
+    Copyright: the libc contributors
+    https://github.com/rust-lang/libc
+
+Optional dependency (NOT enabled in the default/package build)
+--------------------------------------------------------------
+libbpf-rs 0.27.2 and its libbpf-sys 1.7.1+v1.7.0 / libbpf components
+    License: LGPL-2.1-only OR BSD-2-Clause
+    Copyright: the libbpf-rs and libbpf contributors
+    https://github.com/libbpf/libbpf-rs
+    https://github.com/libbpf/libbpf
+    Only built when the optional Cargo feature `poc-libbpf` is enabled. The
+    nsm-cap Debian package builds the default feature set, so no libbpf,
+    libelf or zlib runtime dependency is introduced.
+
+Other transitive Rust crates
+----------------------------
+The complete transitive dependency set and exact versions are recorded in
+Cargo.lock. Their license texts are distributed with the corresponding crate
+sources from crates.io and are made available in the source build tree under
+the Cargo registry/source used to build the package.
+
+Embedded eBPF object
+--------------------
+The userspace binaries embed an eBPF object compiled from src/ebpf/xdp_capture.c.
+Its `license` ELF section declares `Dual BSD/GPL`, which the Linux kernel
+requires for programs using certain BPF helpers. The object is part of this
+package and is not separately sublicensed by this NOTICE.
+
+Full license texts
+------------------
+Copies of the MIT, Apache-2.0, BSD-2-Clause and LGPL-2.1 license texts are
+available from the upstream projects above and from the Debian source package
+used to build this binary package. The proprietary terms for nsm-cap itself are
+in /usr/share/doc/nsm-cap/LICENSE.

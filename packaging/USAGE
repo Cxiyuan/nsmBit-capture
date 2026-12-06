@@ -1,0 +1,63 @@
+nsm-cap 1.0.0 usage
+===================
+
+Foreground capture
+------------------
+  # Validate without root, XDP attach or creating capture files
+  nsm-cap capture --config /etc/nsm-cap/nsm-cap.toml --check-config
+
+  # Foreground capture; output path is used exactly as configured
+  sudo nsm-cap capture --config /etc/nsm-cap/nsm-cap.toml
+
+  # CLI-only example
+  sudo nsm-cap capture --iface ens192 --output /var/tmp/mirror.pcapng \
+      --duration 3600 --filter 'proto=tcp|udp,port=80|443|8000-8080,!src_ip=10.0.0.0/8'
+
+The deprecated `nsmbit` wrapper accepts the same arguments and keeps the same
+exact output path. `nsmbit-probe` remains the stage-0 probe:
+  nsmbit-probe selfcheck --iface ens192 --json /tmp/selfcheck.json
+
+Supervised capture and local API
+--------------------------------
+  sudo nsm-capd --config /etc/nsm-cap/nsm-cap.toml \
+      [--socket /run/nsm-cap/nsm-capd.sock] [--run-dir /run/nsm-cap]
+
+  curl -s --unix-socket /run/nsm-cap/nsm-capd.sock \
+      http://localhost/nsm-cap/v1/status
+  curl -s --unix-socket /run/nsm-cap/nsm-capd.sock \
+      -X POST http://localhost/nsm-cap/v1/capture/start
+  curl -s --unix-socket /run/nsm-cap/nsm-capd.sock \
+      http://localhost/nsm-cap/v1/config
+  curl -s --unix-socket /run/nsm-cap/nsm-capd.sock \
+      -X PUT -H 'Content-Type: application/toml' \
+      --data-binary @new.toml http://localhost/nsm-cap/v1/config
+  curl -s --unix-socket /run/nsm-cap/nsm-capd.sock \
+      -X POST http://localhost/nsm-cap/v1/capture/restart
+  curl -s --unix-socket /run/nsm-cap/nsm-capd.sock \
+      -X POST http://localhost/nsm-cap/v1/reload
+
+Session files
+-------------
+Each supervised start/restart creates a new set:
+  <output-stem>.<session_id>.pcapng
+  <output-stem>.<session_id>.meta.json
+  <output-stem>.<session_id>.stats.jsonl
+
+With `stats = true`:
+  * no stats_path: the stats file is derived from output as above;
+  * stats_path configured: written directly to that path with the session id
+    inserted before the final extension.
+The foreground `nsm-cap capture` command keeps the exact configured output and
+stats_path paths.
+
+Useful checks
+-------------
+  systemctl status nsm-cap     # not installed; this package ships no service
+  nsm-cap --version
+  nsm-capd --version
+  ls -l /run/nsm-cap/nsm-capd.sock
+  journalctl / cat the nsm-capd output for worker start/stop errors
+
+Exit codes for `nsm-cap capture` follow the documented contract: 0 normal stop,
+2 invalid arguments/config/filter, 3 insufficient privileges, 4 interface/XDP,
+5 disk/resource write failure, 6 internal error.

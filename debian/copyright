@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: nsm-cap
+Source: https://github.com/Cxiyuan/nsmBit-capture
+Comment: Proprietary software; see /usr/share/doc/nsm-cap/LICENSE and NOTICE.
+
+Files: *
+Copyright: 2026 nsmBit project
+License: Proprietary
+ All rights reserved. This software is proprietary and confidential. No
+ license or right is granted except by a separate written agreement with the
+ copyright holder; use, copying, modification and distribution are prohibited
+ without such an agreement. See /usr/share/doc/nsm-cap/LICENSE for the full
+ terms. Third-party components remain under their own licenses; see
+ /usr/share/doc/nsm-cap/NOTICE.

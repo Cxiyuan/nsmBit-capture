@@ -1,0 +1,22 @@
+Source: nsm-cap
+Section: net
+Priority: optional
+Maintainer: nsmBit project <maintainers@nsmbit.invalid>
+Build-Depends: debhelper-compat (= 13), build-essential, cargo (>= 1.87), rustc (>= 1.87), clang (>= 14), libc6-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/Cxiyuan/nsmBit-capture
+
+Package: nsm-cap
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: nsmBit mirrored-traffic capture (nsm-cap and nsm-capd)
+ nsm-cap captures mirrored (SPAN) traffic with eBPF/XDP into pcapng plus
+ .meta.json/.stats.jsonl, with userspace filtering and optional delivery to
+ analysis-engine veths. nsm-capd supervises the capture worker and exposes a
+ local Unix-socket HTTP API for start/stop/restart, status, configuration
+ editing and hot reload.
+ .
+ The package includes the deprecated nsmbit wrapper and the stage-0
+ nsmbit-probe selfcheck tool for compatibility. It does not install or start a
+ systemd service; capture requires root or the appropriate capabilities.
