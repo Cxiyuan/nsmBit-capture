@@ -7,8 +7,9 @@ workflow builds `nsm-cap_1.0.0_amd64.deb` first and passes it with `--deb`.
 
 What it checks, in order:
   * Ubuntu 26.04, Linux >= 5.18, root, required tools, clean package state;
-  * `dpkg -i` of the exact deb, package status/version and the T-REL-1 paths,
-    modes and aliases;
+  * `dpkg -i` of the exact deb, package status/version, the T-REL-1 paths
+    and modes, the mandatory `/usr/share/doc/nsm-cap/LICENSES/` texts, and the
+    four binary aliases;
   * `nsm-cap`, `nsm-capd`, `nsmbit` and `nsmbit-probe` display names/versions;
   * `ldd` has no missing libraries and the declared Depends includes libc6;
   * a real veth/netns capture with a userspace filter, deterministic UDP
@@ -422,20 +423,23 @@ def check_installed_files(artifacts):
         "LGPL-2.1-only.txt",
         "MIT.txt",
     )
-    if os.path.isdir(license_dir):
-        for name in license_names:
-            path = os.path.join(license_dir, name)
-            check(
-                os.path.isfile(path),
-                "third-party license file is missing: {}".format(path),
-            )
-            assert_mode(path, 0o644, "third-party license")
-            check(os.path.getsize(path) > 0, "third-party license is empty: {}".format(path))
-        entries = sorted(os.listdir(license_dir))
+    check(
+        os.path.isdir(license_dir),
+        "installed package did not create {}".format(license_dir),
+    )
+    for name in license_names:
+        path = os.path.join(license_dir, name)
         check(
-            entries == sorted(license_names),
-            "LICENSES contains unexpected entries: {!r}".format(entries),
+            os.path.isfile(path),
+            "third-party license file is missing: {}".format(path),
         )
+        assert_mode(path, 0o644, "third-party license")
+        check(os.path.getsize(path) > 0, "third-party license is empty: {}".format(path))
+    entries = sorted(os.listdir(license_dir))
+    check(
+        entries == sorted(license_names),
+        "LICENSES contains unexpected entries: {!r}".format(entries),
+    )
     for path in (
         "/lib/systemd/system/nsm-cap.service",
         "/usr/lib/systemd/system/nsm-cap.service",

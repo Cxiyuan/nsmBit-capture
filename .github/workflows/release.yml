@@ -38,7 +38,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -84,8 +84,13 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          if [ "$(id -u)" -eq 0 ]; then
+            SUDO=""
+          else
+            SUDO="sudo"
+          fi
+          $SUDO apt-get update
+          $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             debhelper build-essential cargo rustc clang libc6-dev \
             iproute2 procps tcpdump python3
           echo "rustc: $(rustc --version)"
@@ -190,16 +195,18 @@ jobs:
           awk 'index($0, "./usr/share/doc/nsm-cap/LICENSES/") != 1' "$actual_all" > "$actual_core"
           LC_ALL=C sort -o "$expected_core" "$expected_core"
           diff -u "$expected_core" "$actual_core"
-          if [ -s "$actual_licenses" ]; then
-            cat > "$expected_licenses" <<'EOF'
+          if [ ! -s "$actual_licenses" ]; then
+            echo "::error::/usr/share/doc/nsm-cap/LICENSES/ is mandatory and must contain the four third-party license texts"
+            exit 1
+          fi
+          cat > "$expected_licenses" <<'EOF'
           ./usr/share/doc/nsm-cap/LICENSES/Apache-2.0.txt
           ./usr/share/doc/nsm-cap/LICENSES/BSD-2-Clause.txt
           ./usr/share/doc/nsm-cap/LICENSES/LGPL-2.1-only.txt
           ./usr/share/doc/nsm-cap/LICENSES/MIT.txt
           EOF
-            LC_ALL=C sort -o "$expected_licenses" "$expected_licenses"
-            diff -u "$expected_licenses" "$actual_licenses"
-          fi
+          LC_ALL=C sort -o "$expected_licenses" "$expected_licenses"
+          diff -u "$expected_licenses" "$actual_licenses"
 
           control_tar="$RUNNER_TEMP/nsm-cap-control.tar"
           dpkg-deb --ctrl-tarfile "$deb" > "$control_tar"
@@ -237,7 +244,7 @@ jobs:
 
       - name: Upload deb package and SHA256
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nsm-cap-deb-ubuntu-26.04
           path: ${{ runner.temp }}/nsm-cap-release/deb/

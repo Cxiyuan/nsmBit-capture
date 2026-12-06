@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v0.2（2026-12-06） |
+| 文档版本 | v0.3（2026-12-06） |
 | 状态 | **未执行（缺 runner）**：`ubuntu-26.04` self-hosted runner 尚未提供；workflow 只提交，未触发。本文件定义命令、预期与判定，不代表任何用例已通过 |
 | 所有者 | tester |
 | 关联 | PR #38（`feat/FP-REL.1-deb-packaging`；打包基线 `f7d2c43`，后续 license clarity 提交增加 `LICENSES/`）；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
@@ -47,6 +47,12 @@ gh workflow run "Release validation (Ubuntu 26.04)" \
 - 不使用 secrets；需要写权限的动作一律不做。
 - 未注册 runner 时不要运行：job 会一直排队，且不会产生任何验证证据。
 
+### 2.1 CI 安全硬化
+
+- `actions/checkout` 固定到 commit SHA `11d5960a326750d5838078e36cf38b85af677262`（v4）。
+- `actions/upload-artifact` 固定到 commit SHA `ea165f8d65b6e75b540449e92b4886f43607fa02`（v4）；`upload-e2e-artifacts` 复合 action 同步固定。
+- release workflow 和 `upload-e2e-artifacts` 兼容“runner 已是 root、没有 sudo”：root 时不调用 sudo；非 root 时使用 sudo，sudo 缺失或失败即红，不绕过权限检查。
+
 ## 3. 工作流步骤与命令
 
 ### 3.1 预检
@@ -56,7 +62,9 @@ gh workflow run "Release validation (Ubuntu 26.04)" \
 test "$ID" = ubuntu
 test "$VERSION_ID" = 26.04
 uname -r                     # >= 5.18
-sudo -n true                 # 非 root 时必须无密码 sudo
+if [ "$(id -u)" -ne 0 ]; then
+  sudo -n true               # 非 root 时必须无密码 sudo
+fi
 command -v ip python3 dpkg git
 ```
 
@@ -65,8 +73,9 @@ command -v ip python3 dpkg git
 ### 3.2 安装构建依赖（按 PR #38 的 `debian/control`）
 
 ```bash
-sudo apt-get update
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
+$SUDO apt-get update
+$SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   debhelper build-essential cargo rustc clang libc6-dev \
   iproute2 procps tcpdump python3
 dpkg-query -W -f='${Version}' rustc
@@ -129,9 +138,9 @@ dpkg-deb --ctrl-tarfile nsm-cap_1.0.0_amd64.deb | tar -xO ./conffiles
   /usr/share/doc/nsm-cap/copyright
   /usr/share/doc/nsm-cap/changelog.gz
   ```
-- `/usr/share/doc/nsm-cap/LICENSES/` 可选；如果存在，只允许且必须包含
+- `/usr/share/doc/nsm-cap/LICENSES/` **必须存在**，且精确包含
   `Apache-2.0.txt`、`BSD-2-Clause.txt`、`LGPL-2.1-only.txt`、`MIT.txt` 四个文件，
-  且非空、0644。不存在时不判失败（T-REL-1 只要求 README/USAGE/LICENSE/NOTICE/变更说明）。
+  非空、0644、无多余条目；缺失或多余条目即红。license clarity 提交后该目录是发布包的一部分，不能再用“可选”校验假绿。
 - `DEBIAN/conffiles` 必须包含 `/etc/nsm-cap/nsm-cap.toml.example`：`dpkg -r` 保留该 conffile，只有 `dpkg --purge` 删除。
 - 不允许出现其他未声明的文件；不允许 `preinst/postinst/prerm/postrm`；不安装 systemd unit/init 脚本；不自动启动服务。
 - `nsmbit` 是 `nsm-cap` 的兼容别名/包装；`nsmbit-probe` 保留原 stage-0 探针（D-066 选择 A），不改成 `nsm-cap`。
@@ -237,7 +246,7 @@ test -e /etc/nsm-cap/qa-user-keep-<pid>.toml
 | 26.04-REL-01 | 预检 OS/内核/权限/工具 | `ID=ubuntu`、`VERSION_ID=26.04`、kernel >=5.18、root/sudo、工具齐全 | workflow 日志 |
 | 26.04-REL-02 | 26.04 源码树构建 deb | `dpkg-checkbuilddeps` + `dpkg-buildpackage` 退出 0，产物 `nsm-cap_1.0.0_amd64.deb` | `dpkg-checkbuilddeps.log`、`dpkg-buildpackage.log` |
 | 26.04-REL-03 | deb 元数据/依赖 | Package/Version/Architecture 精确；Depends 含 libc6，不含 libelf/zlib/libclang | `dpkg-deb-info.txt` |
-| 26.04-REL-04 | deb 内容/无服务脚本 | 核心文件清单精确匹配；`LICENSES/` 只允许四个已知第三方全文；conffiles 含 `/etc/nsm-cap/nsm-cap.toml.example`；无 preinst/postinst/prerm/postrm/systemd | `dpkg-deb-contents.txt`、`dpkg-conffiles.txt` |
+| 26.04-REL-04 | deb 内容/无服务脚本 | 核心文件清单精确匹配；`LICENSES/` 必须存在且精确包含四个已知第三方全文；conffiles 含 `/etc/nsm-cap/nsm-cap.toml.example`；无 preinst/postinst/prerm/postrm/systemd | `dpkg-deb-contents.txt`、`dpkg-conffiles.txt` |
 | 26.04-REL-05 | 安装/版本 | `dpkg -i` 0；状态 `install ok installed 1.0.0` | `dpkg-install.log`、`versions.txt` |
 | 26.04-REL-06 | 四个二进制/别名 | `nsm-cap`/`nsm-capd`/`nsmbit`/`nsmbit-probe` 的 `--version` 显示名和版本正确 | `versions.log` |
 | 26.04-REL-07 | 文件权限/无 setuid | 二进制 0755、文档 0644、无 setuid、无 service | 脚本日志 |
@@ -311,3 +320,4 @@ workflow run 的 artifacts：
 |---|---|---|
 | v0.1 | 2026-12-06 | 初稿：新增 26.04 deb 构建/安装/抓包/API/卸载验证流水线用例；明确仅在 `workflow_dispatch` + self-hosted `ubuntu-26.04` 运行；记录“未执行（缺 runner）”与不测项 |
 | v0.2 | 2026-12-06 | 修正 conffile 语义：`/etc/nsm-cap/nsm-cap.toml.example` 由 debhelper 注册为 conffile，`dpkg -r` 保留、只有 `dpkg --purge` 删除；workflow 增加 conffiles 包内容检查；脚本/文档同步；LICENSES 检查对齐开发最新四个文件 |
+| v0.3 | 2026-12-06 | 首次 dispatch/tag 前硬化：`LICENSES/` 改为强制存在并精确四个文件，缺失即红；`actions/checkout`/`actions/upload-artifact` 固定 commit SHA；release workflow 与 `upload-e2e-artifacts` 兼容 root/无 sudo，非 root 权限失败仍红 |

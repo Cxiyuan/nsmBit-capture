@@ -29,15 +29,20 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        if [ "$(id -u)" -eq 0 ]; then
+          SUDO=""
+        else
+          SUDO="sudo"
+        fi
         owner="$(id -u):$(id -g)"
         artifacts_dir="${{ inputs.artifacts-dir }}"
         log_file="${{ inputs.log-file }}"
 
         if [ -d "$artifacts_dir" ]; then
-          sudo chown -R "$owner" "$artifacts_dir"
+          $SUDO chown -R "$owner" "$artifacts_dir"
         fi
         if [ -n "$log_file" ] && [ -e "$log_file" ]; then
-          sudo chown "$owner" "$log_file"
+          $SUDO chown "$owner" "$log_file"
         fi
 
         # Product evidence (pcapng/JSON/logs/archive) must stay 0600. chown
@@ -67,7 +72,7 @@ runs:
         fi
 
     - name: Upload artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ inputs.name }}
         path: ${{ inputs.artifact-path }}
