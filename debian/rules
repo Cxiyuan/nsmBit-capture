@@ -29,3 +29,9 @@ override_dh_auto_install:
 
 override_dh_auto_clean:
 	rm -rf target
+
+# Keep the third-party license texts readable as .txt. dh_compress would
+# otherwise gzip files above its size threshold (Apache-2.0/LGPL-2.1 here),
+# which conflicts with the packaged LICENSES/ contract.
+override_dh_compress:
+	dh_compress -X LICENSES

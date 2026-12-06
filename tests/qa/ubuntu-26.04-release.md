@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v0.5（2026-12-06） |
-| 状态 | **preflight 两次失败（sudo 未配置 NOPASSWD），待 runner 配置后重跑**：runner `nsm-cap-2604` 已 online；run 47653708165/47655669997 均未进入构建。26.04 仍未验证通过 |
+| 文档版本 | v0.8（2026-12-06） |
+| 状态 | **build/content/cleanup 已通过，测试断言 meta schema 类型修复后待重跑**：run 47671510545 已进入 veth 前台抓包，失败于测试把字符串 `"1"` 当整数 1；已修复。26.04 仍未验证通过 |
 | 所有者 | tester |
 | 关联 | PR #38（已合并到 main `0ea2cff`）；本修复走新的 CI PR；`产品文档/07-QA与发布方案.md` v0.2 第 1.3/2.1/3/6 节；`产品文档/04-决策记录.md` D-064/D-066；`tests/qa/ubuntu-26.04-test-plan.md` |
 | 工作流 | `.github/workflows/release.yml`，名称 `Release validation (Ubuntu 26.04)` |
@@ -40,6 +40,38 @@
   sudo -u runner sudo -n apt-get --version   # 应返回 0
   ```
 - 配置后重新触发；若 `apt-get install` 后 `rustc < 1.87`，Verify build tools 会明确失败，仍需开发/产品决定依赖策略。
+
+## 0.3 NOPASSWD 配置后的 26.04 run
+
+- run 47667178839（PR #46，head `0c35b36`）：
+  - Preflight、安装依赖、Verify build tools、deb 构建、deb 内容校验、`dpkg -i` 均通过；
+  - 失败在测试脚本：`nsm-cap status is 'install ok installed', expected 'install ok installed 1.0.0'`。
+  - 根因：`package_status()` 只查 `${Status}`，调用方却传入带版本的期望值；已新增 `${Status} ${Version}` 查询/断言，保留硬断言。
+- run 47668512620（head `ee216b5`）：
+  - checkout 失败：`could not open directory 'tests/e2e/__pycache__/': Permission denied`。
+  - 根因：root 运行 Python harness 时在 workspace 写入 root-owned `tests/e2e/__pycache__`，下一次 runner checkout 无法清理。
+  - 修复：checkout 前清理 self-hosted workspace；Python harness 设置 `sys.dont_write_bytecode = True`。不修改产品代码。
+- 修复后重跑完整 release workflow，结果以最终 run 为准。
+
+## 0.4 stale package 失败与清理修复
+
+- run 47669208938（head `b0c5319`）：
+  - Clean workspace、checkout、Preflight、安装依赖、Verify build tools、deb 构建、deb 内容校验全部通过；
+  - runtime 步骤失败：`nsm-cap is already installed; the self-hosted runner must be clean before a release validation run`。
+  - 根因：上一次 run 47667178839 在 `package_status` 断言处失败，而该断言在 `try/finally` 之前，导致失败后没有执行 `cleanup_installed_package`，runner 上遗留已安装的 `nsm-cap`。
+  - 修复：
+    1. `run_suite` 把 `dpkg -i`、版本/文件/ldd 检查和拓扑测试全部放进 `try/finally`，任何安装后失败都会 purge；
+    2. release workflow 在 runtime 前增加 stale package 清理：若 `nsm-cap` 仍注册，先 `apt-get purge -y`，再硬断言已清除。
+- 修复后重跑完整 release workflow；仍不得用跳过/弱化断言来绕过遗留包。
+
+## 0.5 meta schema 类型断言修复
+
+- run 47671510545（head `c5cf792`）：
+  - Clean workspace、checkout、Preflight、依赖安装、Verify build tools、deb 构建、内容校验、stale package 清理、`dpkg -i` 均通过；
+  - 前台 veth 抓包已启动；测试在 meta 校验处失败：`meta schema_version is not 1`。
+  - 根因：产品 `SCHEMA_VERSION` 是字符串 `"1"`（`src/stage1/mod.rs`），测试错误地按整数 `1` 断言。
+  - 修复：测试改为断言字符串 `"1"`；保留硬断言，不弱化。
+- 修复后重跑；结果以最终 run 为准。
 
 ## 1. 前置条件
 
@@ -352,9 +384,9 @@ workflow run 的 artifacts：
 
 ## 9. 当前结论
 
-- 26.04 发布/安装验证：**preflight 失败，待 runner 配置 NOPASSWD 后重跑**。
-- run 47653708165 和 47655669997 均在 Preflight 失败（sudo 需要密码），没有进入构建/安装；没有 26.04 deb 产物或安装结果。
-- 修复后必须在真实 26.04 runner 上完整跑绿；在跑绿前，不得对外声明“已支持 Ubuntu 26.04”“deb 已验证”“可发布”。
+- 26.04 发布/安装验证：**修复后待重跑**。
+- run 47667178839 已证明 deb 构建、内容校验和安装通过；run 47668512620 暴露的是测试脚本/self-hosted workspace 清理问题，均已修复，尚未完成最终绿色 run。
+- 在最终 release run 全绿前，不得对外声明“已支持 Ubuntu 26.04”“deb 已验证”“可发布”。
 
 ## 10. 变更记录
 
@@ -365,3 +397,6 @@ workflow run 的 artifacts：
 | v0.3 | 2026-12-06 | 首次 dispatch/tag 前硬化：`LICENSES/` 改为强制存在并精确四个文件，缺失即红；`actions/checkout`/`actions/upload-artifact` 固定 commit SHA；release workflow 与 `upload-e2e-artifacts` 兼容 root/无 sudo，非 root 权限失败仍红 |
 | v0.4 | 2026-12-06 | 首次 26.04 run 47653708165 因 sudo 需要密码失败后修正执行顺序：Preflight 只检查 OS/内核/passwordless sudo/curl/tar/git/python3；构建工具在 apt-get install 后由独立 “Verify build tools” 检查；记录 sudo 组不等于 passwordless sudo，需 NOPASSWD 或 root |
 | v0.5 | 2026-12-06 | 修复后 run 47655669997 仍在 Preflight 失败：`passwordless sudo is required for apt-get`；补记 sudoers NOPASSWD 配置示例和验证命令；明确当前阻塞为 runner sudo 策略，构建工具顺序已修复但尚未进入构建 |
+| v0.6 | 2026-12-06 | NOPASSWD 配置后 run 47667178839 通过构建/内容校验/安装，失败于测试脚本 `${Status}` vs `${Status} ${Version}` 断言；新增 status+version 查询/断言。run 47668512620 因 root-owned `__pycache__` 导致 checkout 失败；增加 self-hosted workspace 清理和 `sys.dont_write_bytecode`，不修改产品 |
+| v0.7 | 2026-12-06 | run 47669208938 通过 build/content/verify，但上一次失败遗留已安装包导致 runtime “already installed”；把安装及后续检查移入 `try/finally`，确保失败后 purge；workflow 在 runtime 前清理 stale `nsm-cap` 包 |
+| v0.8 | 2026-12-06 | run 47671510545 已通过 build/content/cleanup/install 并进入 veth 抓包，失败于测试把字符串 `SCHEMA_VERSION="1"` 当整数 1；修正 meta schema_version 断言 |

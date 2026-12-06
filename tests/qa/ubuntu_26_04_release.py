@@ -43,6 +43,7 @@ import traceback
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
 E2E_DIR = os.path.normpath(os.path.join(HERE, "..", "e2e"))
 sys.path.insert(0, E2E_DIR)
 
@@ -162,8 +163,22 @@ def assert_no_setuid(path, label):
 
 
 def package_status():
+    """dpkg status only (for example 'install ok installed')."""
     result = subprocess.run(
         ["dpkg-query", "-W", "-f=${Status}", "nsm-cap"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def package_status_version():
+    """dpkg status plus version (for example 'install ok installed 1.0.0')."""
+    result = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Status} ${Version}", "nsm-cap"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -178,6 +193,14 @@ def assert_package_status(expected):
     check(
         actual == expected,
         "nsm-cap status is {!r}, expected {!r}".format(actual, expected),
+    )
+
+
+def assert_package_status_version(expected):
+    actual = package_status_version()
+    check(
+        actual == expected,
+        "nsm-cap status/version is {!r}, expected {!r}".format(actual, expected),
     )
 
 
@@ -598,7 +621,7 @@ def validate_pcapng(path, expected_count, expected_snaplen):
 
 def validate_meta(path, iface, expected_count, expect_duration):
     meta = read_json(path)
-    check(meta.get("schema_version") == 1, "meta schema_version is not 1")
+    check(meta.get("schema_version") == "1", "meta schema_version is not '1'")
     check(meta.get("tool_version") == "1.0.0", "meta tool_version is not 1.0.0")
     check(meta.get("status") == "finished", "meta status is not finished")
     check(meta.get("interface") == iface, "meta interface is {!r}, expected {!r}".format(
@@ -969,16 +992,7 @@ def uninstall_reinstall(deb, artifacts):
             ["dpkg-query", "-W", "-f=${Status} ${Version}", "nsm-cap"],
             log_path=logs["reinstall"],
         )
-        version_status = subprocess.run(
-            ["dpkg-query", "-W", "-f=${Status} ${Version}", "nsm-cap"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        check(
-            version_status.stdout.strip() == "install ok installed 1.0.0",
-            "reinstall version is not 1.0.0: {!r}".format(version_status.stdout.strip()),
-        )
+        assert_package_status_version("install ok installed 1.0.0")
         check(os.path.isfile("/usr/bin/nsm-cap"), "reinstall did not restore nsm-cap")
         check(os.path.isfile("/usr/bin/nsm-capd"), "reinstall did not restore nsm-capd")
         check(
@@ -1044,27 +1058,14 @@ def cleanup_installed_package():
 
 def run_suite(deb, artifacts):
     preflight(deb)
-    install_log = os.path.join(artifacts, "dpkg-install.log")
-    cmd(["dpkg", "-i", deb], log_path=install_log)
-    assert_package_status("install ok installed 1.0.0")
-    status = subprocess.run(
-        ["dpkg-query", "-W", "-f=${Status} ${Version}", "nsm-cap"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    check(
-        status.stdout.strip() == "install ok installed 1.0.0",
-        "installed package status/version is not 1.0.0: {!r}".format(
-            status.stdout.strip()
-        ),
-    )
-    check_versions(artifacts)
-    check_installed_files(artifacts)
-    check_ldd(artifacts)
-
     topology = None
     try:
+        install_log = os.path.join(artifacts, "dpkg-install.log")
+        cmd(["dpkg", "-i", deb], log_path=install_log)
+        assert_package_status_version("install ok installed 1.0.0")
+        check_versions(artifacts)
+        check_installed_files(artifacts)
+        check_ldd(artifacts)
         topology = create_topology(artifacts)
         foreground_capture(topology, artifacts)
         daemon_lifecycle(topology, artifacts)
