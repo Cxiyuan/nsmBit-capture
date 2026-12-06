@@ -615,10 +615,20 @@ def scenario_api_concurrency(context):
                 ),
             )
             # The pcapng is published by finish(); the meta/stats journal exists
-            # while running. The output path is asserted after stop in
-            # finish_and_hash().
-            check(os.path.exists(port["meta"]), "port #{} meta is missing".format(index + 1))
-            check(os.path.exists(port["stats"]), "port #{} stats is missing".format(index + 1))
+            # while running. A multi-port worker sends `ready` before its port
+            # threads publish the running meta, so wait for these two bounded
+            # artifacts instead of racing the startup handshake. The output path
+            # is asserted after stop in finish_and_hash().
+            wait_until(
+                lambda: os.path.exists(port["meta"]),
+                10,
+                "port #{} meta after start".format(index + 1),
+            )
+            wait_until(
+                lambda: os.path.exists(port["stats"]),
+                10,
+                "port #{} stats after start".format(index + 1),
+            )
             meta = read_json(port["meta"])
             check(meta["session_id"] == session_id, "port #{} meta session id differs".format(index + 1))
             check(meta["status"] == "running", "port #{} meta is not running".format(index + 1))
