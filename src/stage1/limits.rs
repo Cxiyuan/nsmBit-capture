@@ -101,6 +101,7 @@ pub fn resolve_memory_limit(
         }
         (bytes, "memory_limit_mib")
     } else {
+        let fraction_was_set = fraction.is_some();
         let fraction = fraction.unwrap_or(DEFAULT_MEMORY_FRACTION);
         if !fraction.is_finite() || fraction <= 0.0 || fraction > 1.0 {
             return Err(usage(
@@ -114,10 +115,10 @@ pub fn resolve_memory_limit(
             )
         })?;
         let bytes = (total as f64 * fraction) as u64;
-        let source = if fraction == DEFAULT_MEMORY_FRACTION {
-            "memory_limit_fraction(default)"
-        } else {
+        let source = if fraction_was_set {
             "memory_limit_fraction"
+        } else {
+            "memory_limit_fraction(default)"
         };
         (bytes, source)
     };
