@@ -65,6 +65,7 @@ from stage6_daemon import (
     Context,
     Daemon,
     SimpleVeth,
+    api_json,
     base_config,
     check_error_response,
     multiport_config,
@@ -407,6 +408,7 @@ def scenario_config_boundaries(context):
         # A legal 1.5 MiB document must be accepted (below the 2 MiB limit).
         filler = ("# " + "x" * 72 + "\n") * 20000
         huge = filler + baseline
+        large_bytes = len(huge.encode("utf-8"))
         status_code, headers, payload, raw = put_config(daemon.socket_path, huge)
         check(
             status_code == 200,
@@ -440,7 +442,8 @@ def scenario_config_boundaries(context):
         return {
             "rejected": checked,
             "rejected_count": len(checked),
-            "accepted_large_bytes": os.path.getsize(config),
+            "accepted_large_bytes": large_bytes,
+            "restored_baseline_bytes": os.path.getsize(config),
         }
     finally:
         daemon.stop()
