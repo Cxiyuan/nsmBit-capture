@@ -37,9 +37,9 @@ use super::RingBufferObject;
 use crate::backend::aya_backend::AyaBackend;
 use crate::capture::{
     check_interface, check_kernel, install_signal_handlers, monotonic_timestamp_ns,
-    request_graceful_stop, require_root, resource_stop_kind,
-    set_parent_death_signal, stop_requested, wall_clock_offset_ns, POLL_SLICE, STOP_KIND_CPU,
-    STOP_KIND_DISK, STOP_KIND_MEMORY,
+    request_graceful_stop, require_root, resource_stop_kind, set_parent_death_signal,
+    stop_requested, wall_clock_offset_ns, POLL_SLICE, STOP_KIND_CPU, STOP_KIND_DISK,
+    STOP_KIND_MEMORY,
 };
 use crate::error::{interface, internal, io as io_error, permission, usage, ProbeError};
 use crate::model::{

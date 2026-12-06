@@ -115,10 +115,8 @@ impl Effective {
         }
 
         let veth = VethPlan::from_file(Some(file))?;
-        let memory_limit = limits::resolve_memory_limit(
-            file.memory_limit_mib,
-            file.memory_limit_fraction,
-        )?;
+        let memory_limit =
+            limits::resolve_memory_limit(file.memory_limit_mib, file.memory_limit_fraction)?;
         let ring_budget_override =
             limits::resolve_ring_budget_override(file.ring_budget_mib, memory_limit.bytes)?;
 
@@ -334,11 +332,8 @@ fn validate_multi_session_paths(
         }
         ring_total = ring_total.saturating_add(u64::from(port.ring_buffer));
     }
-    let ring_budget = limits::ring_budget_cap(
-        memory_limit_bytes,
-        engine_count,
-        ring_budget_override,
-    );
+    let ring_budget =
+        limits::ring_budget_cap(memory_limit_bytes, engine_count, ring_budget_override);
     if ring_total > ring_budget {
         return Err(usage(format!(
             "the aggregate ring buffer across {} ports is {} but the memory/engine-derived \
