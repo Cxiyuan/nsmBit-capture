@@ -170,18 +170,18 @@ jobs:
           expected="$RUNNER_TEMP/expected-contents.txt"
           actual="$RUNNER_TEMP/actual-contents.txt"
           cat > "$expected" <<'EOF'
-./etc/nsm-cap/nsm-cap.toml.example
-./usr/bin/nsm-cap
-./usr/bin/nsm-capd
-./usr/bin/nsmbit
-./usr/bin/nsmbit-probe
-./usr/share/doc/nsm-cap/LICENSE
-./usr/share/doc/nsm-cap/NOTICE
-./usr/share/doc/nsm-cap/README
-./usr/share/doc/nsm-cap/USAGE
-./usr/share/doc/nsm-cap/changelog.gz
-./usr/share/doc/nsm-cap/copyright
-EOF
+          ./etc/nsm-cap/nsm-cap.toml.example
+          ./usr/bin/nsm-cap
+          ./usr/bin/nsm-capd
+          ./usr/bin/nsmbit
+          ./usr/bin/nsmbit-probe
+          ./usr/share/doc/nsm-cap/LICENSE
+          ./usr/share/doc/nsm-cap/NOTICE
+          ./usr/share/doc/nsm-cap/README
+          ./usr/share/doc/nsm-cap/USAGE
+          ./usr/share/doc/nsm-cap/changelog.gz
+          ./usr/share/doc/nsm-cap/copyright
+          EOF
           dpkg-deb --fsys-tarfile "$deb" | tar -tf - | grep -v '/$' | LC_ALL=C sort > "$actual"
           LC_ALL=C sort -o "$expected" "$expected"
           diff -u "$expected" "$actual"
