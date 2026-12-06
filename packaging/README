@@ -18,7 +18,12 @@ Package contents
   /usr/share/doc/nsm-cap/LICENSE
   /usr/share/doc/nsm-cap/NOTICE
   /usr/share/doc/nsm-cap/LICENSES/  (third-party full texts)
+  /usr/share/doc/nsm-cap/copyright
+  /usr/share/doc/nsm-cap/changelog.gz
 
+The example configuration is a Debian conffile:
+  * `dpkg -r nsm-cap` keeps /etc/nsm-cap/nsm-cap.toml.example;
+  * `dpkg --purge nsm-cap` removes it.
 The package does not install a systemd unit, does not enable a service and
 does not start capture automatically. Packaged binaries are not setuid.
 
@@ -52,5 +57,5 @@ The proprietary terms are in /usr/share/doc/nsm-cap/LICENSE; third-party
 components and their full license texts are listed in
 /usr/share/doc/nsm-cap/NOTICE and /usr/share/doc/nsm-cap/LICENSES/.
 This package is built from https://github.com/Cxiyuan/nsmBit-capture at version
-1.0.0. Ubuntu 26.04 amd64 is the target platform; Linux 5.18 or newer is
-required for XDP.
+1.0.0. Ubuntu 26.04 amd64 is the target platform, not yet verified; Linux 5.18
+or newer is required for XDP.

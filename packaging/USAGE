@@ -50,6 +50,16 @@ With `stats = true`:
 The foreground `nsm-cap capture` command keeps the exact configured output and
 stats_path paths.
 
+Install and remove
+------------------
+  sudo dpkg -i nsm-cap_1.0.0_amd64.deb
+  sudo dpkg -r nsm-cap       # removes binaries/docs, keeps the conffile example
+  sudo dpkg --purge nsm-cap  # also removes /etc/nsm-cap/nsm-cap.toml.example
+
+/etc/nsm-cap/nsm-cap.toml.example is a Debian conffile. Local edits survive
+`dpkg -r`; purge deletes the package-owned conffile. Installing or removing the
+package never starts or enables a service.
+
 Useful checks
 -------------
   systemctl status nsm-cap     # not installed; this package ships no service

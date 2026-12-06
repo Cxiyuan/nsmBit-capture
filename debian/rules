@@ -10,7 +10,7 @@ override_dh_auto_build:
 	cargo build --release --locked --bin nsm-cap --bin nsm-capd --bin nsmbit --bin nsmbit-probe
 
 override_dh_auto_test:
-	@echo "upstream tests run in GitHub Actions; the dpkg build does not run root/XDP/netns tests"
+	@echo "upstream tests require root/XDP/netns and are covered by CI; deb build skips them"
 
 override_dh_auto_install:
 	install -Dm755 target/release/nsm-cap $(CURDIR)/debian/nsm-cap/usr/bin/nsm-cap
