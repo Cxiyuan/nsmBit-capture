@@ -320,7 +320,7 @@ fn plan(
             stats_interval: file.stats_interval,
         };
 
-        let mut config = build_config(args, explicit, Some(&synthetic)).map_err(|error| {
+        let config = build_config(args, explicit, Some(&synthetic)).map_err(|error| {
             usage(format!(
                 "capture port #{} ({}): {error}",
                 index + 1,
