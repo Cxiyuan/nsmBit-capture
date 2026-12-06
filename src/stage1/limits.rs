@@ -114,7 +114,7 @@ pub fn resolve_memory_limit(
         })?;
         let bytes = (total as f64 * fraction) as u64;
         let source = if fraction == DEFAULT_MEMORY_FRACTION {
-            "memory_limit_fraction (default 0.25)"
+            "memory_limit_fraction(default)"
         } else {
             "memory_limit_fraction"
         };

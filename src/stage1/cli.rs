@@ -24,7 +24,7 @@ when --stats-json is given, a .stats.jsonl event stream for the analysis
 engine. Filtering happens in userspace; non-matching packets are not written
 but are still passed to the host.
 
-Settings may come from a TOML file (--config PATH, see nsmbit.toml.example)
+Settings may come from a TOML file (--config PATH, see nsm-cap.toml.example)
 instead of the command line. Explicit command-line flags override the file.
 Several mirror interfaces can be captured at once by adding one [[capture]]
 table per port; each port then gets its own pcapng/meta/stats files, ring
@@ -64,11 +64,11 @@ MULTI-INTERFACE
   Shared duration, max_file_size, reserve_size, ring_buffer and stats_interval
   stay at the top level. --iface/--output/--filter/--stats-json cannot be used
   with [[capture]] because they would be ambiguous. Duplicate interfaces and
-  overlapping pcapng/meta/stats paths are rejected. The aggregate ring buffer
-  of all ports is limited to 192MB (for example 128MB+64MB or 3x64MB, because
-  a ring is resident roughly twice), resident memory to 512 MiB and process
-  CPU to two cores; crossing a hard limit stops all ports safely with a
-  non-zero exit code.
+  overlapping pcapng/meta/stats paths are rejected. The sum of all port rings
+  must fit the memory/engine-derived budget (see MEMORY BUDGET) and each port
+  ring is 64MB by default or 128MB at most. Resident memory is capped by the
+  configured memory limit and process CPU to two cores; crossing a hard limit
+  stops all ports safely with a non-zero exit code.
 
 VETH DELIVERY (config file only)
   An optional [veth] table copies filtered frames to one aggregate veth per
@@ -86,7 +86,7 @@ VETH DELIVERY (config file only)
   by snaplen are forwarded and counted. archive_filter = \"veth\" (default)
   keeps the pcapng archive aligned with the engine copies; \"all\" archives
   everything. --filter and [[capture]].filter cannot be combined with [veth].
-  See nsmbit.toml.example for the full schema. A missing veth, insufficient
+  See nsm-cap.toml.example for the full schema. A missing veth, insufficient
   MTU, lost permission or full send queue disables/counts that engine path
   without blocking capture; failures are reported and produce exit code 4.
 

@@ -2,7 +2,7 @@
 //!
 //! The file is a flat table of the same settings the command line accepts.
 //! Explicit command-line flags override the file; see [`super::cli`] and
-//! `nsmbit.toml.example` for the documented keys.
+//! `nsm-cap.toml.example` for the documented keys.
 //!
 //! Unknown keys and type mismatches are rejected by serde with the offending
 //! line, so a mistyped option never silently falls back to a default.
