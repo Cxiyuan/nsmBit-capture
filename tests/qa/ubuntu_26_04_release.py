@@ -621,7 +621,7 @@ def validate_pcapng(path, expected_count, expected_snaplen):
 
 def validate_meta(path, iface, expected_count, expect_duration):
     meta = read_json(path)
-    check(meta.get("schema_version") == 1, "meta schema_version is not 1")
+    check(meta.get("schema_version") == "1", "meta schema_version is not '1'")
     check(meta.get("tool_version") == "1.0.0", "meta tool_version is not 1.0.0")
     check(meta.get("status") == "finished", "meta status is not finished")
     check(meta.get("interface") == iface, "meta interface is {!r}, expected {!r}".format(
